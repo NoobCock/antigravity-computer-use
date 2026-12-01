@@ -113,9 +113,8 @@ Terminals and code editors stay click-only, so it can't type commands into them.
   <img src="docs/media/settings-menu.png" width="380" alt="The Settings menu: show bar and glow in recordings, move the bar, glow brightness, and a reminder that Esc or Ctrl+Alt+F12 stops at once.">
 </p>
 
-<kbd>Esc</kbd> stops it at once, wherever you are, and lets go of every key and
-button. Ask it to carry on and it starts fresh. Sign-ins and admin prompts are
-always left to you.
+Click **Pause** on the bar (or press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>F11</kbd>) to pause automation at any time and click **Play** to continue right where it left off without restarting the service.
+<kbd>Esc</kbd> stops the task completely and lets go of every key and button. Sign-ins and admin prompts are always left to you.
 
 ## Long desktop automation jobs in one command
 

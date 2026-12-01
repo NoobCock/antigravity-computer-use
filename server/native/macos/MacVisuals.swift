@@ -97,9 +97,11 @@ final class MacControlPanel: NSPanel {
 }
 
 final class MacVisuals: NSObject {
+    var onPause: (() -> Void)?
     var onStop: (() -> Void)?
     var onToggleTakeover: (() -> Void)?
     var permanentTakeover = false
+    var rearmLocked = false
     var panel: MacControlPanel?
     var barView: MacBarView?
     let menu = MacBarMenu()
@@ -168,6 +170,7 @@ final class MacVisuals: NSObject {
         p.title = "Computer Use"
         p.setAccessibilityRole(.toolbar); p.setAccessibilityLabel("Computer Use controls")
         let view = MacBarView(frame: NSRect(origin: .zero, size: Self.barSize))
+        view.onPause = { [weak self] in self?.onPause?() }
         view.onStop = { [weak self] in self?.stopControl() }
         view.onSettings = { [weak self] in self?.openMenu() }
         p.contentView = view; panel = p; barView = view
@@ -184,18 +187,18 @@ final class MacVisuals: NSObject {
     func refreshBar() {
         guard let view = barView else { return }
         if !activityText.isEmpty && Date().timeIntervalSince(activityAt) > 1.2 { activityText = "" }
-        var next = MacBarModel.make(state: state, prompting: prompting, host: hostName, activity: activityText, lowTime: lowTime, reason: reason, ended: ended)
+        var next = MacBarModel.make(state: state, prompting: prompting, host: hostName, activity: activityText, lowTime: lowTime, reason: reason, ended: ended, rearmLocked: rearmLocked)
         let current = view.model
-        next.stopHover = current.stopHover; next.modeHover = current.modeHover; next.stopPress = current.stopPress
-        next.modePress = current.modePress; next.pressed = current.pressed; next.contrast = MacDesign.increaseContrast
+        next.pauseHover = current.pauseHover; next.stopHover = current.stopHover; next.modeHover = current.modeHover
+        next.pausePress = current.pausePress; next.stopPress = current.stopPress; next.modePress = current.modePress
+        next.pressed = current.pressed; next.contrast = MacDesign.increaseContrast
         view.model = next
     }
     func show(_ next: String) {
         build()
         let latched = !MacFence.latch.isEmpty && MacFence.latchBlocks(MacFence.latch)
         let resolved = MacFence.resolvedState(next, latched: latched)
-        // There is no paused presentation: a legacy paused record is no control.
-        state = resolved == "paused" ? "idle" : resolved
+        state = resolved
         if state != "idle" { ended = false }
         let entrance = visibility.requestShow()
         refreshBar()
@@ -354,13 +357,21 @@ final class MacVisuals: NSObject {
         }
     }
     func mainMenu() -> [MacMenuItem] {
-        [MacMenuItem(kind: "head", text: "Computer Use"),
-         MacMenuItem(id: 1, text: "Show bar and glow in recordings", ticks: true, checked: recordVisuals),
-         MacMenuItem(id: 2, text: "Move bar", note: Self.dockLabel(dock), chevron: true),
-         // One press steps to the next level; the glow changes at once.
-         MacMenuItem(id: 3, text: "Glow brightness", note: windowGlow.level.title),
-         MacMenuItem(id: 4, text: "Permanent takeover (no prompts)", ticks: true, checked: permanentTakeover),
-         MacMenuItem(kind: "rule"), MacMenuItem(kind: "foot")]
+        var items = [MacMenuItem(kind: "head", text: "Computer Use")]
+        if state == "active" && !prompting {
+            items.append(MacMenuItem(id: 5, text: "Pause computer use"))
+        } else if state == "paused" && !rearmLocked {
+            items.append(MacMenuItem(id: 5, text: "Resume computer use"))
+        }
+        items += [
+            MacMenuItem(id: 1, text: "Show bar and glow in recordings", ticks: true, checked: recordVisuals),
+            MacMenuItem(id: 2, text: "Move bar", note: Self.dockLabel(dock), chevron: true),
+            // One press steps to the next level; the glow changes at once.
+            MacMenuItem(id: 3, text: "Glow brightness", note: windowGlow.level.title),
+            MacMenuItem(id: 4, text: "Permanent takeover (no prompts)", ticks: true, checked: permanentTakeover),
+            MacMenuItem(kind: "rule"), MacMenuItem(kind: "foot")
+        ]
+        return items
     }
     func dockMenu() -> [MacMenuItem] {
         [MacMenuItem(kind: "head", text: "Move bar")]
@@ -378,6 +389,9 @@ final class MacVisuals: NSObject {
         case 4:
             onToggleTakeover?()
             menu.refresh(mainMenu())
+        case 5:
+            menu.dismiss(atOnce: false)
+            onPause?()
         case 10..<(10 + MacBarPlacement.docks.count): menu.dismiss(atOnce: false); moveToDock(MacBarPlacement.docks[id - 10])
         case 20: menu.dismiss(atOnce: false); moveToDock("top-centre")
         default: break

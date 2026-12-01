@@ -9,9 +9,10 @@ import {TOOLS, MAX_CHAIN_STEPS, call, validate} from '../server/desktop-tools.mj
 import {parseArguments, parseRunArguments} from '../scripts/arguments.mjs';
 import {describeCommand} from '../scripts/desktop.mjs';
 import {loadDeployment} from '../server/deployment.mjs';
+import {ensureHost} from '../server/build.mjs';
 import {testDirectory} from './paths.mjs';
 
-test('native C# anti-drift cursor trajectory caps and permanent takeover persistence', {skip: process.platform !== 'win32'}, () => {
+test('native C# anti-drift cursor trajectory caps, permanent takeover persistence, and HUD Pause/Play visual export', {skip: process.platform !== 'win32'}, () => {
   const dir = testDirectory('fork-native-tests');
   fs.mkdirSync(dir, {recursive: true});
   const exe = path.join(dir, 'ForkNativeTests.exe');
@@ -30,6 +31,13 @@ test('native C# anti-drift cursor trajectory caps and permanent takeover persist
   const run = spawnSync(exe, [dir], {windowsHide: true, encoding: 'utf8'});
   assert.equal(run.status, 0, run.stdout + run.stderr);
   assert.match(run.stdout, /TOTAL 10/);
+
+  const previewDir = path.join(dir, 'visual-preview');
+  const host = ensureHost();
+  const preview = spawnSync(host.exe, ['--visual-preview', previewDir], {windowsHide: true, encoding: 'utf8'});
+  assert.equal(preview.status, 0, preview.stdout + preview.stderr);
+  assert.match(preview.stdout, /Visual renders and glow checks passed/);
+  assert.ok(fs.existsSync(path.join(previewDir, 'hud-states.png')), 'HUD states sheet rendered with active Pause and paused Play states');
 });
 
 test('Windows AxonHost injects atomic [AbsoluteMoveInput, MouseInput] pairs and clips cursor during click', () => {
@@ -48,11 +56,24 @@ function makeMockRuntime({permissionMode = 'standalone', permanentTakeover = fal
   const guardian = new EventEmitter();
   guardian.permanentTakeover = permanentTakeover;
   guardian.send = () => true;
+  let guardianState = 'idle';
   guardian.request = async msg => {
-    if (msg.op === 'activate') return {allowed: true, state: 'active'};
+    if (msg.op === 'activate') { guardianState = 'active'; return {allowed: true, state: 'active'}; }
+    if (msg.op === 'pause') {
+      if (guardianState === 'stopped') return {allowed: false, state: 'stopped', error: 'cannot_pause_stopped'};
+      if (guardianState !== 'active' && guardianState !== 'paused') return {allowed: false, state: guardianState, error: 'not_active'};
+      guardianState = 'paused';
+      return {allowed: true, state: 'paused'};
+    }
+    if (msg.op === 'resume') {
+      if (guardianState === 'stopped') return {allowed: false, state: 'stopped', error: 'cannot_resume_stopped'};
+      if (guardianState !== 'paused') return {allowed: false, state: guardianState, error: 'not_paused'};
+      guardianState = 'active';
+      return {allowed: true, state: 'active'};
+    }
     if (msg.op === 'capture') return {allowed: true};
     if (msg.op === 'avoid_input') return {allowed: true, moved: false};
-    if (msg.op === 'show_controls') return {state: 'idle', controls_visible: true, desktop_context: {interactive: true}};
+    if (msg.op === 'show_controls') return {state: guardianState, controls_visible: true, desktop_context: {interactive: true}};
     if (msg.op === 'takeover') {
       if (msg.mode === 'enable') guardian.permanentTakeover = true;
       if (msg.mode === 'disable') guardian.permanentTakeover = false;
@@ -62,10 +83,10 @@ function makeMockRuntime({permissionMode = 'standalone', permanentTakeover = fal
         host_managed: permissionMode === 'host-managed',
         auto_approve_active: permissionMode === 'host-managed' || guardian.permanentTakeover,
         decision: msg.mode === 'enable' ? 'takeover-enabled' : msg.mode,
-        state: 'active'
+        state: guardianState
       };
     }
-    return {allowed: true, state: 'active'};
+    return {allowed: true, state: guardianState};
   };
   guardian.prompt = async msg => {
     prompts.push(msg);
@@ -127,7 +148,9 @@ function makeMockRuntime({permissionMode = 'standalone', permanentTakeover = fal
         throw new Error('list_apps should not be called when identity.listed is true');
       }
       if (op === 'authorize') {
-        const sensitive = payload.__risk !== 'routine' || ['paste', 'file_dialog', 'open', 'close_window'].includes(op);
+        const risk = payload.action_args?.__risk ?? payload.__risk;
+        const actionOp = payload.action_op ?? op;
+        const sensitive = risk !== 'routine' || ['paste', 'file_dialog', 'open', 'close_window'].includes(actionOp);
         return {result: {sensitive, label: 'Menu target'}};
       }
       if (op === 'click') {
@@ -307,5 +330,81 @@ test('one-time permanent takeover eliminates repeated prompts, renews active ses
   } finally {
     fs.rmSync(runtime.guardFile, {force: true});
     fs.rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+test('pause and resume suspend automation in place while preserving service, task, token and app grants without restart', async () => {
+  const {runtime, guardian, prompts} = makeMockRuntime({permissionMode: 'standalone', permanentTakeover: false});
+  try {
+    const ready = await runtime.ready();
+    const obs1 = await call(runtime, 'computer_snapshot', {hwnd: 77, with_image: true, reason: 'Approve CanvasDraw once'});
+    assert.equal(prompts.length, 1);
+    const savedToken = runtime.token;
+    assert.ok(savedToken.length > 0);
+    assert.equal(runtime.grants.size, 1);
+
+    // 1. CLI / tool pause suspends control in place: clears stale frames, keeps open task, token, and grants
+    const paused = await call(runtime, 'computer_pause', {});
+    assert.equal(paused.paused, true);
+    assert.equal(paused.state, 'paused');
+    assert.equal(paused.restart_required, false);
+    assert.equal(paused.approved_apps_kept, 1);
+    assert.equal(runtime.frames.size, 0, 'cached frames invalidated on pause');
+    assert.equal(runtime.grants.size, 1, 'app grants preserved across pause');
+    assert.equal(runtime.token, savedToken, 'session token preserved across pause');
+    assert.equal(runtime.taskOpen, true, 'task remains open across pause');
+    assert.equal(runtime.status().paused, true);
+
+    // Actions while paused fail cleanly with control_inactive + paused:true (not control_stopped)
+    await assert.rejects(
+      call(runtime, 'computer_click', {hwnd: 77, observation_id: obs1.metadata.observation_id, index: 1, risk: 'routine', reason: 'Should refuse while paused'}),
+      err => err.code === 'control_inactive' && err.paused === true
+    );
+    const pauseReport = await runtime.awaitHumanStopError({code: 'control_stopped'});
+    assert.equal(pauseReport?.paused_by_human, true);
+    assert.equal(pauseReport?.restart_required, false);
+    assert.equal(pauseReport?.error?.code, 'control_inactive');
+
+    // 2. CLI resume restores active state, refreshes deadline, and continues WITHOUT re-prompting or calling ready
+    runtime.deadline = Date.now() + 1000;
+    const resumed = await call(runtime, 'computer_resume', {});
+    assert.equal(resumed.resumed, true);
+    assert.equal(resumed.state, 'active');
+    assert.equal(resumed.restart_required, false);
+    assert.equal(resumed.approved_apps_kept, 1);
+    assert.ok(runtime.deadline > Date.now() + 300_000, 'session deadline refreshed on resume');
+
+    const obs2 = await call(runtime, 'computer_snapshot', {hwnd: 77, with_image: true, reason: 'Continue right after resume'});
+    assert.equal(prompts.length, 1, 'app approval was preserved across pause/resume without re-prompting');
+    const clickAfterResume = await call(runtime, 'computer_click', {
+      hwnd: 77,
+      observation_id: obs2.metadata.observation_id,
+      index: 1,
+      risk: 'routine',
+      reason: 'Click File after resume'
+    });
+    assert.equal(clickAfterResume.input_completed, true);
+
+    // 3. Native HUD button pause -> HUD Play (human_resume) event also preserves grants and resumes seamlessly
+    guardian.emit('state', 'paused', 'button');
+    assert.equal(runtime.state, 'paused');
+    assert.equal(runtime.grants.size, 1);
+    guardian.emit('state', 'active', 'human_resume');
+    guardian.emit('resume', 'active', 'human_resume');
+    assert.equal(runtime.state, 'active');
+    assert.equal(runtime.grants.size, 1);
+    const obs3 = await call(runtime, 'computer_snapshot', {hwnd: 77, with_image: false, reason: 'Snapshot after HUD Play'});
+    assert.ok(obs3.metadata.observation_id);
+    assert.equal(prompts.length, 1);
+
+    // 4. Pressing Stop while paused still revokes grants and blocks resume
+    guardian.emit('state', 'paused', 'button');
+    await call(runtime, 'computer_stop', {});
+    assert.equal(runtime.state, 'stopped');
+    assert.equal(runtime.grants.size, 0, 'Stop still revokes all grants');
+    await assert.rejects(call(runtime, 'computer_resume', {}), err => err.code === 'control_stopped');
+    assert.equal(ready.session_handle, runtime.sessionHandle);
+  } finally {
+    fs.rmSync(runtime.guardFile, {force: true});
   }
 });

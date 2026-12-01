@@ -40,6 +40,8 @@ export const TOOLS=[
  tool('computer_controls','Explicitly show local controls so the human has Stop. Showing controls never grants an app or sends input.'),
  tool('computer_takeover','Check, enable (with one local human confirmation) or disable permanent takeover ("approve once, permanent takeover"). When enabled, non-blocked apps and routine/sensitive actions run without repeated prompts across turns, tasks and restarts while Esc/Stop and OS credential blocks stay active.',{mode:{type:'string',enum:['status','enable','disable']},reason:str}),
  tool('computer_ready','Start a task: check readiness and reveal local controls once. Pass the session_handle from your previous ready in this conversation so approved apps are not asked again; omit it in a new conversation. Follow next_action.',{session_handle:{type:'string',maxLength:64}}),
+ tool('computer_pause','Pause active desktop control in place without stopping the service, ending the task or revoking app approvals. Releases held inputs and invalidates cached frames; click Play on the control bar or run resume to continue.'),
+ tool('computer_resume','Resume a paused desktop task in place, keeping the running service, task_token, session_handle and approved apps intact. Cannot clear an emergency Stop; take a fresh snapshot after resuming.'),
  tool('computer_stop','Stop: halt input at once, release inputs, end the task and revoke app approvals. Report and wait for the human; never retry immediately.'),
  tool('computer_status','Read status without permission prompts or screenshots.')
 ];
@@ -100,6 +102,8 @@ export async function call(r,name,a){
  if(name==='computer_burst')return r.burst(a);
  if(name==='computer_feedback')return r.feedback(a);
  if(name==='computer_end')return r.finish();
+ if(name==='computer_pause')return r.pause();
+ if(name==='computer_resume')return r.resume();
  if(name==='computer_stop')return r.stop();
  if(name==='computer_launch')return r.launch(a);
  if(name==='computer_run'||name==='computer_chain'){

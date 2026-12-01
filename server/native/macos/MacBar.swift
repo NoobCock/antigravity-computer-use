@@ -9,26 +9,30 @@ import QuartzCore
 // What the bar says. State is carried by the words and the colour of line 1;
 // there is no status dot.
 struct MacBarModel: Equatable {
-    var state = "idle"          // idle, active, asking, stopped, ended
+    var state = "idle"          // idle, active, paused, asking, stopped, ended
     var line1 = "", line2 = ""
-    var hint = false            // "Press Esc to stop"
+    var hint = false            // "Press Esc to stop" (or compact Esc when pauseSlot != 0)
+    var pauseSlot = 0           // 0 nothing, 1 Pause, 2 Play (Resume)
     var slot = 0                // 0 nothing, 1 Stop, 2 Hide
-    var stopHover: CGFloat = 0, modeHover: CGFloat = 0
-    var stopPress: CGFloat = 0, modePress: CGFloat = 0
-    var pressed = 0             // 0 none, 2 the stop slot, 3 Settings
+    var pauseHover: CGFloat = 0, stopHover: CGFloat = 0, modeHover: CGFloat = 0
+    var pausePress: CGFloat = 0, stopPress: CGFloat = 0, modePress: CGFloat = 0
+    var pressed = 0             // 0 none, 1 Pause/Play, 2 the stop slot, 3 Settings
     var contrast = false
 
     // Mirrors Guardian.cs Model(). Line 1 never changes inside a state.
     static func make(state: String, prompting: Bool, host: String, activity: String, lowTime: Bool,
-                     reason: String, ended: Bool) -> MacBarModel {
+                     reason: String, ended: Bool, rearmLocked: Bool = false) -> MacBarModel {
         var m = MacBarModel()
         let name = host.isEmpty ? "Computer Use" : host
         m.state = prompting ? "asking" : state
-        if prompting { m.line1 = "Waiting for your answer"; m.line2 = "Allow or deny below"; m.hint = true; m.slot = 1 }
+        if prompting { m.line1 = "Waiting for your answer"; m.line2 = "Allow or deny below"; m.hint = true; m.slot = 1; m.pauseSlot = 0 }
         else if state == "active" {
             m.line1 = name + " is working"; m.line2 = activity.isEmpty ? "Waiting for the next step" : activity
             if lowTime { m.line2 += " · 1 min left" }
-            m.hint = true; m.slot = 1
+            m.hint = true; m.slot = 1; m.pauseSlot = 1
+        } else if state == "paused" {
+            m.line1 = "Paused"; m.line2 = rearmLocked ? "Inspect cleanup or press Stop" : "Click Play to resume, or Stop to end"
+            m.slot = 1; m.pauseSlot = rearmLocked ? 0 : 2
         } else if state == "stopped" { m.line1 = "Stopped"; m.line2 = stopReason(reason); m.slot = 2 }
         else if ended { m.state = "ended"; m.line1 = "Session ended"; m.line2 = "The time limit ran out"; m.slot = 2 }
         else { m.state = "idle"; m.line1 = name + " is ready"; m.line2 = "Not controlling anything"; m.slot = 2 }
@@ -60,6 +64,7 @@ struct MacBarModel: Equatable {
 
 enum MacBarArt {
     static let width: CGFloat = 440, height: CGFloat = 48
+    static let pauseRect = CGRect(x: 301, y: 2, width: 44, height: 44)
     static let stopRect = CGRect(x: 345, y: 2, width: 44, height: 44)
     static let modeRect = CGRect(x: 394, y: 2, width: 44, height: 44)
     static let line1Font = NSFont.systemFont(ofSize: 13, weight: .semibold)
@@ -68,7 +73,7 @@ enum MacBarArt {
     static let bodyFont = NSFont.systemFont(ofSize: 13)
 
     static func stateColor(_ state: String) -> NSColor {
-        state == "asking" ? MacDesign.amber : state == "stopped" ? MacDesign.rose : state == "active" ? MacDesign.violet : MacDesign.rest
+        state == "paused" || state == "asking" ? MacDesign.amber : state == "stopped" ? MacDesign.rose : state == "active" ? MacDesign.violet : MacDesign.rest
     }
     static func mix(_ a: NSColor, _ b: NSColor, _ t: CGFloat) -> NSColor {
         let t = max(0, min(1, t))
@@ -95,6 +100,11 @@ enum MacBarArt {
         func line(_ a: CGFloat, _ b: CGFloat, _ c: CGFloat, _ d: CGFloat) { pen.move(to: NSPoint(x: a, y: b)); pen.line(to: NSPoint(x: c, y: d)) }
         switch name {
         case "stop": NSBezierPath(roundedRect: CGRect(x: 4, y: 4, width: 12, height: 12), xRadius: 3, yRadius: 3).fill()
+        case "pause":
+            NSBezierPath(roundedRect: CGRect(x: 5.25, y: 4.5, width: 3.25, height: 11), xRadius: 1.4, yRadius: 1.4).fill()
+            NSBezierPath(roundedRect: CGRect(x: 11.5, y: 4.5, width: 3.25, height: 11), xRadius: 1.4, yRadius: 1.4).fill()
+        case "play":
+            pen.move(to: NSPoint(x: 6.5, y: 4.5)); pen.line(to: NSPoint(x: 15.5, y: 10)); pen.line(to: NSPoint(x: 6.5, y: 15.5)); pen.close(); pen.fill()
         case "settings":
             line(2.75, 6.5, 10.25, 6.5); line(14.75, 6.5, 17.25, 6.5); line(2.75, 13.5, 5.25, 13.5); line(9.75, 13.5, 17.25, 13.5)
             pen.appendOval(in: CGRect(x: 10.25, y: 4.25, width: 4.5, height: 4.5)); pen.appendOval(in: CGRect(x: 5.25, y: 11.25, width: 4.5, height: 4.5))
@@ -103,7 +113,7 @@ enum MacBarArt {
         case "chevron": pen.move(to: NSPoint(x: 7.5, y: 4.75)); pen.line(to: NSPoint(x: 12.75, y: 10)); pen.line(to: NSPoint(x: 7.5, y: 15.25))
         default: break
         }
-        if name != "stop" { pen.stroke() }
+        if name != "stop" && name != "pause" { pen.stroke() }
         NSGraphicsContext.restoreGraphicsState()
     }
     static func plate(_ target: CGRect, tint: NSColor, level: CGFloat, pressed: Bool, rose: Bool) {
@@ -134,21 +144,36 @@ enum MacBarArt {
             hostIcon.draw(in: CGRect(x: 12, y: 12, width: 24, height: 24), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high])
             left = 46
         }
-        var textRight = stopRect.minX - 6
+        let actionLeft = m.pauseSlot != 0 ? pauseRect.minX : stopRect.minX
+        var textRight = actionLeft - 6
         if m.hint {
-            // "Press [Esc] to stop": the key, directly before its mouse equivalent.
-            let tail = textWidth("to stop", line2Font), key = textWidth("Esc", capFont) + 12, lead = textWidth("Press", line2Font)
-            var x = stopRect.minX - 4 - tail
-            text("to stop", line2Font, soft, CGRect(x: x, y: 0, width: tail + 2, height: height))
-            x -= 6 + key
-            _ = keyCap("Esc", x: x, y: 14.5, height: 19, ink: strong)
-            x -= 6 + lead
-            text("Press", line2Font, soft, CGRect(x: x, y: 0, width: lead + 2, height: height))
-            textRight = x - 10
+            if m.pauseSlot != 0 {
+                let key = textWidth("Esc", capFont) + 12
+                let x = actionLeft - 4 - key
+                _ = keyCap("Esc", x: x, y: 14.5, height: 19, ink: strong)
+                textRight = x - 8
+            } else {
+                // "Press [Esc] to stop": the key, directly before its mouse equivalent.
+                let tail = textWidth("to stop", line2Font), key = textWidth("Esc", capFont) + 12, lead = textWidth("Press", line2Font)
+                var x = actionLeft - 4 - tail
+                text("to stop", line2Font, soft, CGRect(x: x, y: 0, width: tail + 2, height: height))
+                x -= 6 + key
+                _ = keyCap("Esc", x: x, y: 14.5, height: 19, ink: strong)
+                x -= 6 + lead
+                text("Press", line2Font, soft, CGRect(x: x, y: 0, width: lead + 2, height: height))
+                textRight = x - 10
+            }
         }
         let tone = m.contrast ? MacDesign.paperText : stateColor(m.state)
         text(m.line1, line1Font, tone, CGRect(x: left, y: 7, width: textRight - left, height: 18))
         text(m.line2, line2Font, soft, CGRect(x: left, y: 25, width: textRight - left, height: 16))
+        if m.pauseSlot == 1 {
+            plate(pauseRect, tint: MacDesign.amber, level: m.pauseHover, pressed: m.pressed == 1, rose: false)
+            icon("pause", pauseRect.minX + 12, pauseRect.minY + 12, mix(rest, MacDesign.amber, max(m.pauseHover, m.pressed == 1 ? 1 : 0)), scale: pressing(m.pausePress))
+        } else if m.pauseSlot == 2 {
+            plate(pauseRect, tint: MacDesign.violet, level: m.pauseHover, pressed: m.pressed == 1, rose: false)
+            icon("play", pauseRect.minX + 12, pauseRect.minY + 12, mix(MacDesign.violet, strong, max(m.pauseHover, m.pressed == 1 ? 1 : 0)), scale: pressing(m.pausePress))
+        }
         if m.slot == 1 {
             plate(stopRect, tint: MacDesign.rose, level: m.stopHover, pressed: m.pressed == 2, rose: true)
             icon("stop", stopRect.minX + 12, stopRect.minY + 12, mix(rest, MacDesign.rose, max(m.stopHover, m.pressed == 2 ? 1 : 0)), scale: pressing(m.stopPress))
@@ -281,10 +306,11 @@ enum MacMenuArt {
 final class MacBarView: NSView {
     var model = MacBarModel() { didSet { if model != oldValue { needsDisplay = true; refreshAccessibility() } } }
     var icon: NSImage? { didSet { needsDisplay = true } }
-    var onStop: (() -> Void)?, onSettings: (() -> Void)?
+    var onPause: (() -> Void)?, onStop: (() -> Void)?, onSettings: (() -> Void)?
     private var over = 0, down = 0
-    private var hoverFrom: (stop: CGFloat, mode: CGFloat) = (0, 0), pressFrom: (stop: CGFloat, mode: CGFloat) = (0, 0)
+    private var hoverFrom: (pause: CGFloat, stop: CGFloat, mode: CGFloat) = (0, 0, 0), pressFrom: (pause: CGFloat, stop: CGFloat, mode: CGFloat) = (0, 0, 0)
     private var hoverAt = 0.0, pressAt = 0.0, fade: Timer?
+    private lazy var pauseElement = MacBarElement(host: self, index: 1)
     private lazy var stopElement = MacBarElement(host: self, index: 2)
     private lazy var modeElement = MacBarElement(host: self, index: 3)
     override var isFlipped: Bool { true }
@@ -297,20 +323,21 @@ final class MacBarView: NSView {
     }
     required init?(coder: NSCoder) { fatalError("unused") }
     override func draw(_ dirtyRect: NSRect) { MacBarArt.drawBar(model, icon: icon) }
-    func rect(for index: Int) -> CGRect { index == 2 ? MacBarArt.stopRect : MacBarArt.modeRect }
-    // 2 for the stop slot (when it holds a button), 3 for Settings, 0 elsewhere.
+    func rect(for index: Int) -> CGRect { index == 1 ? MacBarArt.pauseRect : index == 2 ? MacBarArt.stopRect : MacBarArt.modeRect }
+    // 1 for Pause/Play, 2 for the stop slot (when it holds a button), 3 for Settings, 0 elsewhere.
     func button(at point: CGPoint) -> Int {
+        if model.pauseSlot != 0 && MacBarArt.pauseRect.contains(point) { return 1 }
         if model.slot != 0 && MacBarArt.stopRect.contains(point) { return 2 }
         return MacBarArt.modeRect.contains(point) ? 3 : 0
     }
     func buttonAt(window point: NSPoint) -> Int { button(at: convert(point, from: nil)) }
     private func hovered(_ index: Int) {
         guard index != over else { return }
-        over = index; hoverFrom = (model.stopHover, model.modeHover); hoverAt = CACurrentMediaTime(); NSCursor.arrow.set(); animate()
+        over = index; hoverFrom = (model.pauseHover, model.stopHover, model.modeHover); hoverAt = CACurrentMediaTime(); NSCursor.arrow.set(); animate()
     }
     private func held(_ index: Int) {
         guard index != down else { return }
-        down = index; pressFrom = (model.stopPress, model.modePress); pressAt = CACurrentMediaTime(); model.pressed = index; animate()
+        down = index; pressFrom = (model.pausePress, model.stopPress, model.modePress); pressAt = CACurrentMediaTime(); model.pressed = index; animate()
     }
     // button.hover: the plate arrives over Fast and leaves over FastLeave.
     // button.press: the icon eases to PressScale over Press, and back. Both
@@ -329,17 +356,20 @@ final class MacBarView: NSView {
             return reduce || t >= 1 ? to : from + (to - from) * CGFloat(MacDesign.easeOut(t))
         }
         var next = model
+        next.pauseHover = ease(hoverFrom.pause, over == 1 ? 1 : 0, hoverAt, over == 1 ? MacDesign.fast : MacDesign.fastLeave)
         next.stopHover = ease(hoverFrom.stop, over == 2 ? 1 : 0, hoverAt, over == 2 ? MacDesign.fast : MacDesign.fastLeave)
         next.modeHover = ease(hoverFrom.mode, over == 3 ? 1 : 0, hoverAt, over == 3 ? MacDesign.fast : MacDesign.fastLeave)
+        next.pausePress = ease(pressFrom.pause, down == 1 ? 1 : 0, pressAt, MacDesign.press)
         next.stopPress = ease(pressFrom.stop, down == 2 ? 1 : 0, pressAt, MacDesign.press)
         next.modePress = ease(pressFrom.mode, down == 3 ? 1 : 0, pressAt, MacDesign.press)
         model = next
-        if next.stopHover == (over == 2 ? 1 : 0), next.modeHover == (over == 3 ? 1 : 0), next.stopPress == (down == 2 ? 1 : 0), next.modePress == (down == 3 ? 1 : 0) {
+        if next.pauseHover == (over == 1 ? 1 : 0), next.stopHover == (over == 2 ? 1 : 0), next.modeHover == (over == 3 ? 1 : 0),
+           next.pausePress == (down == 1 ? 1 : 0), next.stopPress == (down == 2 ? 1 : 0), next.modePress == (down == 3 ? 1 : 0) {
             fade?.invalidate(); fade = nil
         }
     }
-    func resetPointerState() { over = 0; down = 0; hoverFrom = (0, 0); pressFrom = (0, 0); fade?.invalidate(); fade = nil
-        var next = model; next.stopHover = 0; next.modeHover = 0; next.stopPress = 0; next.modePress = 0; next.pressed = 0; model = next }
+    func resetPointerState() { over = 0; down = 0; hoverFrom = (0, 0, 0); pressFrom = (0, 0, 0); fade?.invalidate(); fade = nil
+        var next = model; next.pauseHover = 0; next.stopHover = 0; next.modeHover = 0; next.pausePress = 0; next.stopPress = 0; next.modePress = 0; next.pressed = 0; model = next }
     override func mouseMoved(with event: NSEvent) { if down == 0 { hovered(buttonAt(window: event.locationInWindow)) } }
     override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
     override func mouseExited(with event: NSEvent) { if down == 0 { hovered(0) } }
@@ -352,16 +382,24 @@ final class MacBarView: NSView {
         held(0); hovered(buttonAt(window: event.locationInWindow))
         if inside { activate(target) }
     }
-    func activate(_ index: Int) { if index == 2 { onStop?() } else if index == 3 { onSettings?() } }
+    func activate(_ index: Int) { if index == 1 { onPause?() } else if index == 2 { onStop?() } else if index == 3 { onSettings?() } }
     func refreshAccessibility() {
         setAccessibilityLabel("Computer use: \(model.line1), \(model.line2)")
+        pauseElement.setAccessibilityLabel(model.pauseSlot == 2 ? "Resume computer use" : "Pause computer use")
         stopElement.setAccessibilityLabel(model.slot == 2 ? "Hide controls" : "Stop computer use (Esc)")
         removeAllToolTips()
+        if model.pauseSlot != 0 { addToolTip(MacBarArt.pauseRect, owner: (model.pauseSlot == 2 ? "Resume computer use" : "Pause computer use") as NSString, userData: nil) }
         if model.slot != 0 { addToolTip(MacBarArt.stopRect, owner: (model.slot == 2 ? "Hide controls" : "Stop computer use · Esc or ⌃⌥F12") as NSString, userData: nil) }
         addToolTip(MacBarArt.modeRect, owner: "Settings" as NSString, userData: nil)
         modeElement.setAccessibilityLabel("Settings")
     }
-    override func accessibilityChildren() -> [Any]? { model.slot != 0 ? [stopElement, modeElement] : [modeElement] }
+    override func accessibilityChildren() -> [Any]? {
+        var list: [Any] = []
+        if model.pauseSlot != 0 { list.append(pauseElement) }
+        if model.slot != 0 { list.append(stopElement) }
+        list.append(modeElement)
+        return list
+    }
 }
 
 final class MacBarElement: NSAccessibilityElement {

@@ -1,5 +1,5 @@
 import {randomBytes,timingSafeEqual} from 'node:crypto';
-const readOnly=new Set(['computer_status','computer_apps','computer_stop','computer_controls','computer_prepare_update','computer_takeover']);
+const readOnly=new Set(['computer_status','computer_apps','computer_stop','computer_pause','computer_resume','computer_controls','computer_prepare_update','computer_takeover']);
 const denied=(code,message)=>{throw Object.assign(Error(message),{code});};
 // A bearer capability coordinates cooperating clients; it is not proof of a
 // host conversation identity and cannot isolate hostile same-account processes.
@@ -9,7 +9,8 @@ export const ORPHAN_TAKEOVER_MS=30*60*1000;
 function denyOwned(state,message){
  const orphan=state?.task_open===true&&state.recovered_task!==true&&state.task_liveness==='orphaned'&&
   state.held_resources?.grants===0&&state.held_resources?.input_held===false&&!state.approved_apps?.length;
- const hint=orphan?' If this was your task and you lost its token, run stop or use Stop on the control bar.':'';
+ const pausedHint=state?.state==='paused'?' Control is currently paused; click Play on the control bar or run resume, then continue with the existing --task token instead of calling ready.':'';
+ const hint=orphan?' If this was your task and you lost its token, run stop or use Stop on the control bar.':pausedHint;
  denied('task_owned',message+hint);
 }
 export class TaskOwnership {

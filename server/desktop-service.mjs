@@ -121,7 +121,7 @@ export async function serveDesktop({directory=dataDir(),runtime,idlePolicy='shut
         // Discovery sends no desktop input and changes no grants. Losing its
         // client must not latch emergency Stop on an otherwise active task.
         // Observations can open permission dialogs, so they still cancel.
-        stopOnDisconnect=name!=='computer_apps';
+        stopOnDisconnect=!['computer_apps','computer_status','computer_pause','computer_resume'].includes(name);
         // A replacement starts passively under the updater's installation lock.
         // No task may acquire control until health verification and unlock.
         if(fs.existsSync(path.join(path.dirname(directory),'update-switching.json'))&&!['computer_status','computer_stop','computer_shutdown','computer_prepare_update'].includes(name))throw Object.assign(Error('Installation update is in progress; no desktop input was accepted.'),{code:'update_in_progress'});
@@ -179,7 +179,7 @@ export async function serveDesktop({directory=dataDir(),runtime,idlePolicy='shut
           taskOwnership.authorize(name,request.task_token,state);
           if(name==='computer_shutdown'&&(busy||state.task_open!==false))throw Object.assign(Error('End the owned task and await cleanup before shutdown.'),{code:'task_requires_end'});
         }
-        const control=['computer_status','computer_stop','computer_shutdown'].includes(name);
+        const control=['computer_status','computer_stop','computer_pause','computer_shutdown'].includes(name);
         if(busy&&!control)throw Object.assign(Error('Desktop operation pending; send one action at a time.'),{code:'operation_pending'});
         if(name==='computer_shutdown'){
           // Do not acknowledge a closed service before native cleanup succeeds.
@@ -189,8 +189,8 @@ export async function serveDesktop({directory=dataDir(),runtime,idlePolicy='shut
         }
         if(!control){busy=true;executing=true;}
         try{
-          if(coordinator&&!['computer_status','computer_apps','computer_stop','computer_controls','computer_end','computer_takeover'].includes(name))await coordinator.ensure();
-          if(!['computer_status','computer_apps','computer_controls','computer_stop','computer_takeover'].includes(name))runtime.markActivity?.();
+          if(coordinator&&!['computer_status','computer_apps','computer_stop','computer_pause','computer_controls','computer_end','computer_takeover'].includes(name))await coordinator.ensure();
+          if(!['computer_status','computer_apps','computer_controls','computer_stop','computer_pause','computer_takeover'].includes(name))runtime.markActivity?.();
           if(name==='computer_ready')await runtime.redeemCaller?.(request.caller_nonce);
           const raw=await call(runtime,name,request.args||{});
           if(coordinator&&name==='computer_end'&&raw.ended===true)await coordinator.release();
@@ -205,7 +205,7 @@ export async function serveDesktop({directory=dataDir(),runtime,idlePolicy='shut
           queueIncident(name,reply);
           finished=true;socket.end(JSON.stringify(reply)+'\n');
         }finally{if(!control)busy=false;}
-      })().catch(async error=>{const human=['computer_status','computer_stop','computer_shutdown','computer_ready'].includes(ticket?.command)?null:await runtime.awaitHumanStopError?.(error).catch(()=>null);finished=true;const result={ok:false,...(safeWaitMetrics(error.wait_metrics)?{wait_metrics:safeWaitMetrics(error.wait_metrics)}:{}),...(error.delivery_unknown===true||error.code==='input_outcome_unknown'?{delivery_unknown:true,observe_before_continuing:true}:{}),...(error.repeated_failure===true?{repeated_failure:true}:{}),...(Number.isSafeInteger(error.recovery_attempts_remaining)?{recovery_attempts_remaining:error.recovery_attempts_remaining}:{}),error:{code:error.code||'refused',message:error.message,...(error.hint?{hint:error.hint}:{})}};if(human)Object.assign(result,human);Object.assign(result,recoveryAdvice(result,ticket?.command));queueIncident(ticket?.command,result);if(ticket)result.receipt=receipts.finish(ticket,result);socket.end(JSON.stringify(result)+'\n');});
+      })().catch(async error=>{const human=['computer_status','computer_stop','computer_pause','computer_shutdown','computer_ready'].includes(ticket?.command)?null:await runtime.awaitHumanStopError?.(error).catch(()=>null);finished=true;const result={ok:false,...(error.paused===true?{paused:true,restart_required:false}:{}),...(safeWaitMetrics(error.wait_metrics)?{wait_metrics:safeWaitMetrics(error.wait_metrics)}:{}),...(error.delivery_unknown===true||error.code==='input_outcome_unknown'?{delivery_unknown:true,observe_before_continuing:true}:{}),...(error.repeated_failure===true?{repeated_failure:true}:{}),...(Number.isSafeInteger(error.recovery_attempts_remaining)?{recovery_attempts_remaining:error.recovery_attempts_remaining}:{}),error:{code:error.code||'refused',message:error.message,...(error.hint?{hint:error.hint}:{})}};if(human)Object.assign(result,human);Object.assign(result,recoveryAdvice(result,ticket?.command));queueIncident(ticket?.command,result);if(ticket)result.receipt=receipts.finish(ticket,result);socket.end(JSON.stringify(result)+'\n');});
     });
   });
   server.on('error',()=>shutdown().catch(()=>{}));

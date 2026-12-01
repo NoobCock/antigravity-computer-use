@@ -265,8 +265,8 @@ test('Stop survives service replacement until the next ready; ordinary idle shut
   const guardian=new EventEmitter();guardian.send=()=>{};guardian.request=async()=>({state:'stopped',controls_visible:true});
   const replacement=new Runtime({latchFile:file,guardian,driver:{abort:async()=>{}},sessions:{register(){}}});
   assert.equal(replacement.state,'stopped');await assert.rejects(replacement.grant(1),e=>e.code==='control_stopped');
-  assert.equal(replacement.resume,undefined,'there is no Resume');
-  assert(fs.existsSync(file),'grant never clears Stop; only ready does');
+  await assert.rejects(replacement.resume(),e=>e.code==='control_stopped','resume never clears Stop');
+  assert(fs.existsSync(file),'grant and resume never clear Stop; only ready does');
   // Native controls that still report stopped after the marker is cleared are an old build.
   const old=await replacement.ready();assert.equal(old.ready,false);assert.equal(old.error.code,'native_latch_still_enforced');assert.equal(old.next_action,'native_update_required');
  }finally{fs.rmSync(dir,{recursive:true,force:true});}

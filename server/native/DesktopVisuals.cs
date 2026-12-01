@@ -121,18 +121,20 @@ namespace Axon {
             }
         }
         // ---- The control bar: a 440 x 48 pill. Left to right: the host's icon,
-        // two lines of text, the Esc hint, Stop (or Hide), a hairline, Settings.
+        // two lines of text, the Esc hint, Pause/Play (when active or paused), Stop (or Hide), a hairline, Settings.
         internal const int HudWidth=440,HudHeight=48;
+        internal static Rectangle PauseRect {get {return new Rectangle(301,2,44,44);}}
         internal static Rectangle StopRect {get {return new Rectangle(345,2,44,44);}}
         internal static Rectangle ModeRect {get {return new Rectangle(394,2,44,44);}}
         internal sealed class HudModel {
             internal string State="idle",Line1="",Line2="";
-            internal bool Hint;            // "Press Esc to stop"
+            internal bool Hint;            // "Press Esc to stop" (or compact Esc when PauseSlot != 0)
+            internal int PauseSlot;        // 0 nothing, 1 Pause, 2 Play (Resume)
             internal int Slot;             // 0 nothing, 1 Stop, 2 Hide
             internal Image Icon;           // the host's own icon, or null
-            internal float StopHover,ModeHover;  // 0..1
-            internal float StopPress,ModePress;  // 0..1, how far a press has landed
-            internal int Pressed;          // 0 none, 2 stop slot, 3 settings
+            internal float PauseHover,StopHover,ModeHover;  // 0..1
+            internal float PausePress,StopPress,ModePress;  // 0..1, how far a press has landed
+            internal int Pressed;          // 0 none, 1 pause/play slot, 2 stop slot, 3 settings
             internal bool HighContrast;
         }
         static string semibold;
@@ -171,6 +173,16 @@ namespace Axon {
                 pen.StartCap=pen.EndCap=LineCap.Round;pen.LineJoin=LineJoin.Round;
                 if(name=="stop") {
                     using(GraphicsPath square=Overlay.RoundRect(new RectangleF(4,4,12,12),3))using(SolidBrush fill=new SolidBrush(color))g.FillPath(fill,square);
+                } else if(name=="pause") {
+                    using(SolidBrush fill=new SolidBrush(color)) {
+                        using(GraphicsPath b1=Overlay.RoundRect(new RectangleF(5.25f,4.5f,3.25f,11f),1.4f))g.FillPath(fill,b1);
+                        using(GraphicsPath b2=Overlay.RoundRect(new RectangleF(11.5f,4.5f,3.25f,11f),1.4f))g.FillPath(fill,b2);
+                    }
+                } else if(name=="play") {
+                    using(GraphicsPath tri=new GraphicsPath())using(SolidBrush fill=new SolidBrush(color)) {
+                        tri.AddPolygon(new PointF[]{new PointF(6.5f,4.5f),new PointF(15.5f,10f),new PointF(6.5f,15.5f)});
+                        g.FillPath(fill,tri);g.DrawPath(pen,tri);
+                    }
                 } else if(name=="settings") {
                     g.DrawLine(pen,2.75f,6.5f,10.25f,6.5f);g.DrawLine(pen,14.75f,6.5f,17.25f,6.5f);
                     g.DrawLine(pen,2.75f,13.5f,5.25f,13.5f);g.DrawLine(pen,9.75f,13.5f,17.25f,13.5f);
@@ -205,20 +217,33 @@ namespace Axon {
                 var mode=g.InterpolationMode;g.InterpolationMode=InterpolationMode.HighQualityBicubic;
                 g.DrawImage(m.Icon,new RectangleF(12,12,24,24));g.InterpolationMode=mode;left=46;
             }
-            float textRight=StopRect.Left-6;
+            int actionLeft=m.PauseSlot!=0?PauseRect.Left:StopRect.Left;
+            float textRight=actionLeft-6;
             if(m.Hint) {
-                // "Press [Esc] to stop": the key, directly before its mouse equivalent.
-                using(Font small=Face(12,false))using(Font cap=Face(11,true)) {
-                    float tail=TextWidth(g,"to stop",small),key=TextWidth(g,"Esc",cap)+12,lead=TextWidth(g,"Press",small);
-                    float x=StopRect.Left-4-tail;
-                    Text(g,"to stop",small,soft,new RectangleF(x,0,tail+2,HudHeight));
-                    x-=6+key;
-                    using(GraphicsPath keycap=Overlay.RoundRect(new RectangleF(x,14.5f,key,19),5))
-                    using(Pen outline=new Pen(Color.FromArgb(102,strong),1))g.DrawPath(outline,keycap);
-                    Text(g,"Esc",cap,strong,new RectangleF(x+6,14.5f,key-6,19));
-                    x-=6+lead;
-                    Text(g,"Press",small,soft,new RectangleF(x,0,lead+2,HudHeight));
-                    textRight=x-10;
+                if(m.PauseSlot!=0) {
+                    // Compact "[Esc]" hint right before Pause so Line1/Line2 keep full width.
+                    using(Font cap=Face(11,true)) {
+                        float key=TextWidth(g,"Esc",cap)+12;
+                        float x=actionLeft-4-key;
+                        using(GraphicsPath keycap=Overlay.RoundRect(new RectangleF(x,14.5f,key,19),5))
+                        using(Pen outline=new Pen(Color.FromArgb(102,strong),1))g.DrawPath(outline,keycap);
+                        Text(g,"Esc",cap,strong,new RectangleF(x+6,14.5f,key-6,19));
+                        textRight=x-8;
+                    }
+                } else {
+                    // "Press [Esc] to stop": the key, directly before its mouse equivalent.
+                    using(Font small=Face(12,false))using(Font cap=Face(11,true)) {
+                        float tail=TextWidth(g,"to stop",small),key=TextWidth(g,"Esc",cap)+12,lead=TextWidth(g,"Press",small);
+                        float x=actionLeft-4-tail;
+                        Text(g,"to stop",small,soft,new RectangleF(x,0,tail+2,HudHeight));
+                        x-=6+key;
+                        using(GraphicsPath keycap=Overlay.RoundRect(new RectangleF(x,14.5f,key,19),5))
+                        using(Pen outline=new Pen(Color.FromArgb(102,strong),1))g.DrawPath(outline,keycap);
+                        Text(g,"Esc",cap,strong,new RectangleF(x+6,14.5f,key-6,19));
+                        x-=6+lead;
+                        Text(g,"Press",small,soft,new RectangleF(x,0,lead+2,HudHeight));
+                        textRight=x-10;
+                    }
                 }
             }
             // State is carried by the words, and by the colour of line 1.
@@ -226,6 +251,13 @@ namespace Axon {
             Color tone=m.HighContrast?SystemColors.WindowText:StateColor(m.State);
             using(Font first=Face(13,true))Text(g,m.Line1,first,tone,new RectangleF(left,7,textRight-left,18));
             using(Font second=Face(12,false))Text(g,m.Line2,second,soft,new RectangleF(left,25,textRight-left,16));
+            if(m.PauseSlot==1) {
+                Plate(g,PauseRect,Amber,m.PauseHover,m.Pressed==1);
+                Icon(g,"pause",PauseRect.X+12,PauseRect.Y+12,m.HighContrast?rest:Mix(rest,Amber,Math.Max(m.PauseHover,m.Pressed==1?1:0)),Pressing(m.PausePress));
+            } else if(m.PauseSlot==2) {
+                Plate(g,PauseRect,Violet,m.PauseHover,m.Pressed==1);
+                Icon(g,"play",PauseRect.X+12,PauseRect.Y+12,m.HighContrast?rest:Mix(Violet,strong,Math.Max(m.PauseHover,m.Pressed==1?1:0)),Pressing(m.PausePress));
+            }
             if(m.Slot==1) {
                 Plate(g,StopRect,Rose,m.StopHover,m.Pressed==2);
                 Icon(g,"stop",StopRect.X+12,StopRect.Y+12,m.HighContrast?rest:Mix(rest,Rose,Math.Max(m.StopHover,m.Pressed==2?1:0)),Pressing(m.StopPress));
@@ -369,7 +401,7 @@ namespace Axon {
             g.TranslateTransform(-HudWidth/2f,-HudHeight/2f);
             Hud(g,model);g.Restore(saved);
         }
-        internal static void RigidHud(Graphics g,Bitmap bodyPicture,float k,double a,double d,float cx,float cy,bool highContrast) {
+        internal static void RigidHud(Graphics g,Bitmap bodyPicture,float k,double a,double d,float cx,float cy,bool highContrast,bool hasPause=false) {
             int Width=(int)Math.Round(HudWidth*k),Height=(int)Math.Round(HudHeight*k);
             float w=(float)(Width*a),h=(float)(Height*d);
             Color surface=highContrast?SystemColors.Window:InkSurface;
@@ -379,7 +411,8 @@ namespace Axon {
             using(GraphicsPath edge=Overlay.RoundRect(new RectangleF(pill.X+.5f,pill.Y+.5f,w-1,h-1),(h-1)/2f))
             using(Pen border=new Pen(highContrast?SystemColors.WindowText:Color.FromArgb(41,255,255,255),highContrast?2:1))g.DrawPath(border,edge);
             // The content band, in DIP: inside the border, clear of the caps.
-            const float top=7,bottom=41,textFrom=8,split=338,buttonsTo=432;
+            const float top=7,bottom=41,textFrom=8,buttonsTo=432;
+            float split=hasPause?296f:338f;
             float s=Math.Min(1f,h/Height);
             bool exact=s>=.999f;
             g.InterpolationMode=exact?InterpolationMode.NearestNeighbor:InterpolationMode.HighQualityBilinear;
@@ -592,20 +625,21 @@ namespace Axon {
                 }
             }
             string[][] states={
-                new string[]{"active","Antigravity is working","Reading the screen · 1 min left","1","1"},
-                new string[]{"active","Computer Use is working","Waiting for the next step","1","1"},
-                new string[]{"asking","Waiting for your answer","Allow or deny below","1","1"},
-                new string[]{"stopped","Stopped","You pressed Esc","0","2"},
-                new string[]{"stopped","Stopped","Still releasing a key or button","0","0"},
-                new string[]{"idle","Antigravity is ready","Not controlling anything","0","2"},
-                new string[]{"idle","Session ended","The time limit ran out","0","2"},
+                new string[]{"active","Antigravity is working","Reading the screen · 1 min left","1","1","1"},
+                new string[]{"active","Computer Use is working","Waiting for the next step","1","1","1"},
+                new string[]{"paused","Paused","Click Play to resume, or Stop to end","0","1","2"},
+                new string[]{"asking","Waiting for your answer","Allow or deny below","1","1","0"},
+                new string[]{"stopped","Stopped","You pressed Esc","0","2","0"},
+                new string[]{"stopped","Stopped","Still releasing a key or button","0","0","0"},
+                new string[]{"idle","Antigravity is ready","Not controlling anything","0","2","0"},
+                new string[]{"idle","Session ended","The time limit ran out","0","2","0"},
             };
             using(Bitmap sheet=new Bitmap((HudWidth+40)*2,(HudHeight+24)*states.Length*2*2,PixelFormat.Format32bppArgb)) {
                 using(Graphics g=Graphics.FromImage(sheet)) {
                     g.Clear(Color.FromArgb(60,64,72));g.ScaleTransform(2,2);
                     for(int hover=0;hover<2;hover++)for(int i=0;i<states.Length;i++) {
-                        HudModel model=new HudModel();model.State=states[i][0];model.Line1=states[i][1];model.Line2=states[i][2];model.Hint=states[i][3]=="1";model.Slot=Int32.Parse(states[i][4]);
-                        if(hover==1){model.StopHover=1;model.ModeHover=i%2;model.Pressed=i%3==0?2:0;model.StopPress=model.Pressed==2?1:0;}
+                        HudModel model=new HudModel();model.State=states[i][0];model.Line1=states[i][1];model.Line2=states[i][2];model.Hint=states[i][3]=="1";model.Slot=Int32.Parse(states[i][4]);model.PauseSlot=Int32.Parse(states[i][5]);
+                        if(hover==1){model.PauseHover=model.PauseSlot!=0?1:0;model.StopHover=1;model.ModeHover=i%2;model.Pressed=i%3==0?2:0;model.StopPress=model.Pressed==2?1:0;}
                         var saved=g.Save();g.TranslateTransform(20,12+(HudHeight+24)*(i+hover*states.Length));Hud(g,model);g.Restore(saved);
                     }
                 }

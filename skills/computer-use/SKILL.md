@@ -29,7 +29,7 @@ Or append `--task <task_token>` to subsequent task commands (including `ready` a
 
 `{{DESKTOP_COMMAND}} snapshot --task <task_token> --hwnd <observed-window>`
 
-On `task_owned`, wait for the owning task to finish; never fetch another conversation's token or End on its behalf. `status`, `apps`, `takeover` and `stop` work without `--task`. After `end`, discard the old token.
+On `task_owned`, wait for the owning task to finish; never fetch another conversation's token or End on its behalf. `status`, `apps`, `takeover`, `pause`, `resume` and `stop` work without `--task`. After `end`, discard the old token.
 If your own task is orphaned with zero grants and no input held, use `stop` or the bar’s Stop. Never replay input after a lost response.
 
 - On error, follow its `recovery` object (`actor`, `command`/`reason`, `safe_when`). On `ready:true`, use `apps` or `launch --observe`.
@@ -45,9 +45,7 @@ Finish with `end`. `ready` starts a task; to check state after `end`, use `statu
 If you noticed a skill or runtime problem, keep private notes during the task and, after `end`, follow the report step in [finishing and reports](references/finishing-and-reports.md).
 Report only what the app showed. If it shows no output path, use at most one visible control that opens the output folder, or say the path was not shown. Do not explore history panels, hover for tooltips or search the disk to find it.
 For physical handoff (a human presses Esc or takes over): at most one bounded input attempt, then stop issuing controller calls and wait for the human. Details in the handoff reference below.
-If any result shows `state: stopped` or `control_reason: escape`, the human stopped you: say so plainly in your reply (for example "You pressed Esc, so I stopped after X"), never call it a clean finish, and do not resume until asked.
-H/F/N are the observed handle, frame and index. Brackets mark optional flags.
-
+If a reply shows `paused:true` or `state: paused`, control is paused in place (service, `task_token` and approvals stay alive): wait for the human, then run `resume` (if paused) and `snapshot`—never restart or call `ready`. On `state: stopped` or `control_reason: escape`, say so plainly and wait.
 | Command | Named arguments |
 | --- | --- |
 | `launch` | `--app EXE_OR_APP_BUNDLE --observe --reason TEXT`; on a Mac an app name such as `TextEdit` also works |
@@ -68,7 +66,7 @@ H/F/N are the observed handle, frame and index. Brackets mark optional flags.
 | `burst` | `--hwnd H --frames 6 --interval-ms 150 --reason TEXT` captures a short sequence |
 | `wait_change` | `--hwnd H --observation-id F --timeout-ms 30000 --reason TEXT` |
 | `close_window` | `--hwnd H --reason TEXT` |
-| `end`, `status` | No arguments |
+| `pause`, `resume`, `end`, `status` | No arguments (`pause`/`resume` suspend or continue in place without restarting) |
 
 - **Tree first.** Read `tree` first; open `image.path` with the host image viewer (`read_file`) only for pixel coordinates, visual claims, or when the tree cannot answer. Each image view costs a model turn; JSON or labels alone do not prove visual behavior.
 - Every action consumes its `observation_id` and returns a **fresh frame and tree**—use it directly without taking a redundant snapshot. Pixel targets require a fresh viewed image; add `--image` to named actions when needed.

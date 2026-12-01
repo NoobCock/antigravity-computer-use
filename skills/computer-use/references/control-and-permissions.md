@@ -12,11 +12,13 @@ Each app has a tier, returned in the reply and in `status` `approved_apps`:
 - **click** (terminals and IDEs): left click, pointer moves and scrolling only. Typing, keys, right or middle click, drags, pastes and value writes are refused with `app_tier_click`. Run shell commands with your own shell tool instead; never type into a terminal.
 - Protected apps (UAC and elevation, the lock screen, security tools, password managers and wallets) and this controller's own host app are never driven.
 
-## Stop, Esc and the human
+## Pause, Resume, Stop and Esc
 
-Human mouse and keyboard input does not pause you. Esc, Ctrl+Alt+F12 (Control+Option+F12 on Mac) and the bar's Stop halt input at once and end your task. There is no re-arm: report and wait for the human, and never retry immediately.
-When the human asks you to continue, `ready --session-handle H` starts a fresh task after the runtime verifies that inputs were released; apps approved earlier in the conversation stay approved.
-There is no Pause and no Resume. Never restart a service to get around Stop.
+Normal mouse and keyboard input does not pause you automatically.
+- **Pause / Play (Resume)**: Clicking **Pause** on the floating bar, pressing `Ctrl+Alt+F11` (`Control+Option+F11` / bar menu on Mac), or running `pause` suspends input immediately and releases held keys/buttons.
+  It keeps the background service, `task_token` and app approvals alive. When the human clicks **Play** or asks to continue (run `resume` if still `paused`), take a fresh `snapshot --task <task_token> --hwnd H` directly without calling `ready`.
+- **Stop / Esc**: Pressing `Esc`, `Ctrl+Alt+F12` (`Control+Option+F12` on Mac), or the bar's **Stop** button halts input at once, revokes current task grants, and ends the task.
+  Report what was done and wait for the human; never retry immediately or restart a service to bypass Stop. When the human later asks for a new task, `ready --session-handle H` starts fresh once input cleanup is verified.
 
 ## Links and money
 

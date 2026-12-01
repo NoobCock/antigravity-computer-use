@@ -372,7 +372,7 @@ export function recoveryAdvice(result,operation){
  if(['stop_persistence_failed','guard_persistence_failed'].includes(code))return {...extra,next_action:'inspect_stop_persistence_without_restart',replay_allowed:false};
  if(['permission_denied','approval_timeout','confirmation_required'].includes(code))return {...extra,next_action:'await_user_decision',replay_allowed:false};
  if(code==='control_stopped')return {...extra,next_action:'report_and_wait_for_human',replay_allowed:false};
- if(code==='control_inactive')return {...extra,next_action:'inspect_status_then_human_controls',replay_allowed:false};
+ if(code==='control_inactive')return {...extra,next_action:result.paused_by_human===true||result.paused===true?'ask_human_before_resume':'inspect_status_then_human_controls',replay_allowed:false};
  // Ordinary refusals raised before the input they guard. Any reply where input
  // already ran returned inspect_effect_without_replay above.
  if(code==='obscured')return {...extra,next_action:'observe_and_retarget',replay_allowed:false};

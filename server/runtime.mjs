@@ -234,6 +234,7 @@ export class Runtime {
       // reason session_expired (older controls give no reason). Report that
       // to in-flight calls as a renewable session_limit.
       if(previousState==='active'&&s==='idle'&&(!reason||reason==='session_expired')&&this.token)this.sessionExpired=true;
+      if(previousState==='paused'&&s==='active'){this.deadline=Date.now()+contract.session_ms;this.sessionExpired=false;}
       this.state=s;
       if((reason==='guardian_exited'&&previousState!=='idle'||reason==='guardian_unresponsive')&&this.latchFile)try{persistRecoveryStop(this.latchFile,this.recoveredTask&&this.priorGuard?this.priorGuard:path.basename(this.guardFile),{unconfirmed:reason==='guardian_unresponsive'||priorStopUnconfirmed});}catch{}
       if(s==='stopped'&&this.latchFile){try{const latch=readStopLatch(this.latchFile);if(!latch||latch.value!=='stopped'&&!latch.unconfirmed)throw Error('invalid latch');if(latch.unconfirmed&&!persistenceFailure(reason))this.lastControlReason='guardian_stop_unconfirmed';}catch{this.lastControlReason='stop_persistence_failed';this.diagnosticError='stop_persistence_failed';}}
@@ -250,8 +251,11 @@ export class Runtime {
         if(source!=='human_resume'||_state!=='idle'||persistenceFailure(this.lastControlReason)||this.lastControlReason==='guardian_stop_unconfirmed')return;
         if(this.latchFile&&readStopLatch(this.latchFile))return;
         this.state='idle';
+      }else if(this.state==='paused'&&(_state==='active'||_state==='idle')){
+        if(this.latchFile&&readStopLatch(this.latchFile))return;
+        this.state=_state;
       }
-      this.frames.clear();this.lastControlReason=source==='host_resume'?'host_authorized_resume':'human_resume';if(this.state==='active')this.deadline=Date.now()+contract.session_ms;
+      this.frames.clear();this.lastControlReason=source==='host_resume'?'host_authorized_resume':'human_resume';if(this.state==='active'){this.deadline=Date.now()+contract.session_ms;this.sessionExpired=false;}
     });
   }
   stamp(){return {__session:this.token};}
@@ -450,12 +454,17 @@ export class Runtime {
     const reason=this.humanStop?.reason||this.lastControlReason;
     return {stopped_by_human:true,stop_reason:reason,error:{code:'control_stopped',message:`The human ${HUMAN_STOP_WORDS[reason]||'stopped the task'} while this was running, so input stopped. Part of this action may already have been sent. Do not call ready or retry: report what was done and wait for the human to ask again.`,...(error?.code&&error.code!=='control_stopped'?{interrupted:error.code}:{})}};
   }
-  // Esc can end the native worker a moment before the guardian's stopped
-  // state arrives, so a failure Esc typically causes waits briefly for it.
+  humanPauseError(error){
+    if(this.state!=='paused'||(this.latchFile&&readStopLatch(this.latchFile)))return null;
+    const reason=this.lastControlReason||'paused';
+    return {paused_by_human:true,paused:true,pause_reason:reason,restart_required:false,task_ended:false,error:{code:'control_inactive',message:'Computer Use is paused (service, task_token and app approvals remain active). Do not restart the service or call end/ready: wait for the human to click Play on the control bar or ask you to run resume, then take a fresh snapshot.',...(error?.code&&error.code!=='control_inactive'?{interrupted:error.code}:{})}};
+  }
+  // Esc or Pause can end the native worker a moment before the guardian's
+  // state arrives, so a failure Esc/Pause typically causes waits briefly for it.
   async awaitHumanStopError(error,{waitMs=750,stepMs=50}={}){
-    const waits=['host_exited','input_outcome_unknown','control_changed','control_stopped','focus_changed'].includes(error?.code);
+    const waits=['host_exited','input_outcome_unknown','control_changed','control_stopped','control_inactive','focus_changed'].includes(error?.code);
     for(const end=Date.now()+(waits?waitMs:0);;){
-      const human=Runtime.prototype.humanStopError.call(this,error);
+      const human=Runtime.prototype.humanStopError.call(this,error)||Runtime.prototype.humanPauseError.call(this,error);
       if(human||Date.now()>=end)return human;
       await new Promise(resolve=>setTimeout(resolve,stepMs));
     }
@@ -498,11 +507,15 @@ export class Runtime {
     return null;
   }
   enforceStopLatch(){
-    if(this.latchFile){const latch=readStopLatch(this.latchFile);if(latch){this.stop().catch(()=>{});if(latch.invalid)fail('stop_persistence_failed','Cannot verify the Stop marker; no input was sent.');fail('control_stopped','The human stopped this task. No input was sent. Report what you did and wait for the human; do not retry. The next ready starts a fresh task.');}}
+    if(this.latchFile){const latch=readStopLatch(this.latchFile);if(latch){if(this.state!=='stopped')this.stop().catch(()=>{});else this.state='stopped';if(latch.invalid)fail('stop_persistence_failed','Cannot verify the Stop marker; no input was sent.');fail('control_stopped','The human stopped this task. No input was sent. Report what you did and wait for the human; do not retry. The next ready starts a fresh task.');}}
   }
   check(){
     if(this.state==='idle'&&this.sessionExpired)fail('session_limit','The control session reached its time limit. No input was sent. Renew the task (end, then ready) and continue from a fresh observation.');
     if(this.state==='stopped')fail('control_stopped','The human stopped this task. No input was sent. Report what you did and wait for the human; do not retry. The next ready starts a fresh task.');
+    if(this.state==='paused'){
+      const err=new HostError('control_inactive','Computer Use is paused (service, task_token and app approvals remain active). Wait for the human to click Play on the control bar or run resume when asked, then take a fresh snapshot; no service restart or ready is needed.',null);
+      err.paused=true;throw err;
+    }
     if(this.state!=='active')fail('control_inactive',`Control is ${this.state}. Ask the human before continuing; resume only when they say so, or start a fresh task with ready.`);
     Runtime.prototype.enforceStopLatch.call(this);
   }
@@ -1137,6 +1150,40 @@ export class Runtime {
       await new Promise(resolve=>setTimeout(resolve,100));
     }
   }
+  async pause(){
+    if(this.recoveredTask)fail('recovered_cleanup_unverified','Inspect or end the recovered task before pausing.');
+    if(this.state==='stopped')fail('control_stopped','Control is already stopped; pause is unavailable after Stop.');
+    Runtime.prototype.enforceStopLatch.call(this);
+    if(this.state==='paused')return {paused:true,state:'paused',task_open:this.taskOpen===true,session_handle:this.sessionHandle??null,approved_apps_kept:this.grants.size,restart_required:false,next_action:'resume_when_ready'};
+    if(this.state!=='active')fail('control_inactive','Control is not currently active. Start and observe an app first, or use controls to show the bar.');
+    this.generation++;this.frames.clear();
+    const [outcome]=await Promise.allSettled([this.guardian.request({op:'pause'}),Promise.resolve().then(()=>this.driver.abort?.())]);
+    if(outcome.status==='rejected')throw outcome.reason;
+    const reply=outcome.value;
+    if(!reply?.allowed||reply.state!=='paused'){
+      if(reply?.state==='stopped'||this.state==='stopped')fail('control_stopped','Control was stopped before pause completed.');
+      fail('control_inactive','Local controls could not enter pause. Inspect status.');
+    }
+    this.state='paused';this.lastControlReason='requested_pause';
+    return {paused:true,state:'paused',task_open:this.taskOpen===true,session_handle:this.sessionHandle??null,approved_apps_kept:this.grants.size,restart_required:false,next_action:'resume_when_ready'};
+  }
+  async resume(){
+    if(this.recoveredTask)fail('recovered_cleanup_unverified','Inspect or end the recovered task before resuming.');
+    if(this.state==='stopped')fail('control_stopped','Control was stopped, not paused. Start a fresh task with ready when the human asks.');
+    Runtime.prototype.enforceStopLatch.call(this);
+    if(this.state==='active')return {resumed:true,state:'active',task_open:this.taskOpen===true,session_handle:this.sessionHandle??null,approved_apps_kept:this.grants.size,restart_required:false,observe_before_continuing:true,next_action:'observe_again'};
+    if(this.state!=='paused')fail('control_inactive','Control is not paused. Use ready to start a task or snapshot to observe.');
+    const reply=await this.guardian.request({op:'resume'});
+    Runtime.prototype.enforceStopLatch.call(this);
+    if(!reply?.allowed||!['active','idle'].includes(reply.state)){
+      if(reply?.state==='stopped'||this.state==='stopped')fail('control_stopped','Control was stopped; cannot resume.');
+      fail('control_inactive','Local controls refused to resume from pause. Inspect status or use the control bar.');
+    }
+    this.generation++;this.frames.clear();
+    this.state=reply.state;this.lastControlReason='host_authorized_resume';
+    if(this.state==='active'){this.deadline=Date.now()+contract.session_ms;this.sessionExpired=false;}
+    return {resumed:true,state:this.state,task_open:this.taskOpen===true,session_handle:this.sessionHandle??null,approved_apps_kept:this.grants.size,restart_required:false,observe_before_continuing:true,next_action:'observe_again'};
+  }
   async stop(){
     this.callerHost=null;
     if(this.stopping)return this.stopping;
@@ -1209,6 +1256,6 @@ export class Runtime {
     }
     return {task_age_ms:open&&this.taskOpenedAt?Math.max(0,Math.round(now-this.taskOpenedAt)):null,last_activity_ms_ago:open?idle:null,actions_used:this.token&&Number.isFinite(this.remaining)?Math.max(0,contract.action_budget-this.remaining):0,actions_limit:contract.action_budget,held_resources:held,task_origin:!open?'none':recovered?'previous_controller':'this_controller',controller_uptime_ms:Math.round(process.uptime()*1000),task_liveness:liveness,task_liveness_rule:rule};
   }
-  status(){return {...Runtime.prototype.taskInfo.call(this),state:this.state,task_open:this.taskOpen===true,recovered_task:this.recoveredTask===true,remaining_actions:this.remaining,approved_apps:[...this.grants.values()].map(w=>({pid:w.pid,path:w.path,tier:w.tier??accessTier(w,Runtime.prototype.callerPolicy.call(this))})),runtime:nativePlatform().runtime,build_version:VERSION,build_id:BUILD_ID,private_data_storage:this.privateDataStorage,real_cursor:true,custom_cursor:this.guardian.customCursor??null,permission_mode:this.permissionMode,permanent_takeover:Runtime.prototype.isPermanentTakeover.call(this),...(this.approvalsSaved===false?{approvals_saved:false}:{}),takeover_mode:this.guardian.takeoverMode||savedTakeoverMode(path.join(dataDir(),'control-preferences.json'),this.takeoverMode),control_reason:this.lastControlReason,...(this.state==='stopped'&&HUMAN_STOP_REASONS.has(this.lastControlReason)?{stopped_by_human:true}:{}),...Runtime.prototype.callerReport.call(this)};}
+  status(){return {...Runtime.prototype.taskInfo.call(this),state:this.state,task_open:this.taskOpen===true,recovered_task:this.recoveredTask===true,remaining_actions:this.remaining,approved_apps:[...this.grants.values()].map(w=>({pid:w.pid,path:w.path,tier:w.tier??accessTier(w,Runtime.prototype.callerPolicy.call(this))})),runtime:nativePlatform().runtime,build_version:VERSION,build_id:BUILD_ID,private_data_storage:this.privateDataStorage,real_cursor:true,custom_cursor:this.guardian.customCursor??null,permission_mode:this.permissionMode,permanent_takeover:Runtime.prototype.isPermanentTakeover.call(this),...(this.approvalsSaved===false?{approvals_saved:false}:{}),takeover_mode:this.guardian.takeoverMode||savedTakeoverMode(path.join(dataDir(),'control-preferences.json'),this.takeoverMode),control_reason:this.lastControlReason,...(this.state==='paused'?{paused:true,restart_required:false}:{}),...(this.state==='stopped'&&HUMAN_STOP_REASONS.has(this.lastControlReason)?{stopped_by_human:true}:{}),...Runtime.prototype.callerReport.call(this)};}
   async close(){const normal=this.state==='idle';if(!normal)await this.stop();else await this.driver.abort?.();await this.guardian.close({normal});this.sessions.close();}
 }

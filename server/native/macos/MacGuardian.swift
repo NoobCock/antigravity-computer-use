@@ -190,6 +190,7 @@ final class MacPanicMonitor {
 final class MacGuardian: NSObject {
     var state = "idle", token = "", until: Int64 = 0
     var bootUntil: UInt64 = 0
+    var pausedRemainingMs: Int64 = 0
     var cleanupPending = false
     var grants = Set<String>()
     // App keys approved at the click tier (terminals and IDEs).
@@ -233,6 +234,12 @@ final class MacGuardian: NSObject {
         _ = NSApplication.shared; NSApp.setActivationPolicy(.accessory)
         try Data("\(getpid())|\(try macProcessStart(getpid()))".utf8).write(to: URL(fileURLWithPath: MacFence.file + ".guardian"), options: [.atomic])
         chmod(MacFence.file + ".guardian", 0o600)
+        visuals.rearmLocked = rearmLocked
+        visuals.onPause = { [weak self] in
+            guard let self = self else { return }
+            if self.state == "active" && self.prompt == nil { _ = self.pauseControl("button") }
+            else if self.state == "paused" { _ = self.resumeControl("human_resume") }
+        }
         visuals.onStop = { [weak self] in self?.stop("button") }
         visuals.onToggleTakeover = { [weak self] in guard let self = self else { return }; self.setPermanentTakeover(!self.permanentTakeover) }
         retireSmartMode()
@@ -244,7 +251,7 @@ final class MacGuardian: NSObject {
         try writeState(); visuals.hide()
         emit(["ev": "settings", "takeover_mode": "manual", "permanent_takeover": permanentTakeover])
         emit(["ev": "ready", "pid": Int(getpid()), "hotkey": false, "presence": false, "platform": "darwin",
-              "clear_stop": true, "session_reason": true, "remembered_approvals": true, "access_tiers": true, "prompt_card": true, "permanent_takeover": true])
+              "clear_stop": true, "session_reason": true, "remembered_approvals": true, "access_tiers": true, "prompt_card": true, "permanent_takeover": true, "pause_resume": true])
         timer = Timer(timeInterval: 0.07, repeats: true) { [weak self] _ in self?.tick() }
         RunLoop.main.add(timer!, forMode: .common); RunLoop.main.add(timer!, forMode: .modalPanel)
         Thread.detachNewThread { [weak self] in
@@ -318,6 +325,32 @@ final class MacGuardian: NSObject {
         emit(["ev": "state", "state": state, "reason": effectiveReason, "custom_cursor": visuals.cursorApplied])
     }
     func stop(_ reason: String) { MacFence.emergency(reason); set("stopped", reason: reason) }
+    func pauseControl(_ reason: String) -> Bool {
+        if state == "paused" { return true }
+        guard state == "active", prompt == nil else { return false }
+        pausedRemainingMs = max(120_000, until - MacFenceState.now)
+        set("paused", reason: reason)
+        return state == "paused"
+    }
+    func resumeControl(_ source: String) -> Bool {
+        guard state == "paused", !rearmLocked, !MacFence.latchBlocks(MacFence.latch), MacInputLedger.recover() else { return false }
+        if !token.isEmpty {
+            do { try ensureWatchdog() } catch { return false }
+            let sessionMs = Int64(MacContract.value["session_ms"] as? Int ?? 600_000)
+            let span = pausedRemainingMs > 0 ? max(pausedRemainingMs, sessionMs) : sessionMs
+            let wallNow = MacFenceState.now
+            let nextUntil = wallNow + min(span, sessionMs)
+            let nextBoot = MacDeadline.create(requested: nextUntil, wallNow: wallNow, bootNow: MacDeadline.now, maximumMs: Int(sessionMs))
+            guard nextBoot > 0 else { return false }
+            until = nextUntil; bootUntil = nextBoot; visuals.deadlineMs = nextUntil
+            set("active", reason: source)
+            if state == "active" { emit(["ev": source == "host_resume" ? "host_resume" : "human_resume", "state": "active"]) }
+            return state == "active"
+        }
+        set("idle", reason: source)
+        if state == "idle" { emit(["ev": source == "host_resume" ? "host_resume" : "human_resume", "state": "idle"]) }
+        return state == "idle"
+    }
     // There is no Pause and no Resume (owner decision, #99): Esc, Control+
     // Option+F12 or the bar's Stop end the task, and the agent's next ready
     // clears a confirmed Stop after cleanup proof. A "paused" record left by an
@@ -379,7 +412,7 @@ final class MacGuardian: NSObject {
                 reply(["controls_visible": visuals.visible, "cursor": state == "active", "takeover_mode": "manual", "material_backend": "ink_surface",
                        "record_visuals": visuals.recordVisuals, "line1": visuals.barView?.model.line1 ?? "", "line2": visuals.barView?.model.line2 ?? "",
                        "dock": visuals.dock, "glow_level": visuals.windowGlow.level.rawValue])
-            case "show_controls": rearmLocked = (message["rearm_locked"] as? Bool) ?? false; visuals.ended = false; visuals.show(state); controlsUntil = .distantFuture; reply(["controls_visible": visuals.visible, "rearm_locked": rearmLocked, "material_backend": "ink_surface"])
+            case "show_controls": rearmLocked = (message["rearm_locked"] as? Bool) ?? false; visuals.rearmLocked = rearmLocked; visuals.ended = false; visuals.show(state); controlsUntil = .distantFuture; reply(["controls_visible": visuals.visible, "rearm_locked": rearmLocked, "material_backend": "ink_surface"])
             case "dismiss_controls": if ["active", "paused"].contains(state) { stop("dismiss") }; visuals.hide(); reply(["controls_visible": false])
             case "attach": reply(["registered": true]) // worker self-registers before reporting ready
             case "activate":
@@ -402,9 +435,12 @@ final class MacGuardian: NSObject {
                     }
                 } else { allowed = false }
                 reply(["allowed": allowed, "moved": moved])
-            case "pause", "resume":
-                // Removed: nothing pauses or resumes control. Refused without effect.
-                reply(["allowed": false, "error": "pause_removed"])
+            case "pause":
+                let ok = pauseControl("request")
+                reply(ok ? ["allowed": true] : ["allowed": false, "error": state == "stopped" ? "cannot_pause_stopped" : "not_active"])
+            case "resume":
+                let ok = resumeControl("host_resume")
+                reply(ok ? ["allowed": true] : ["allowed": false, "error": state == "stopped" ? "cannot_resume_stopped" : "not_paused"])
             case "clear_stop": reply(clearStop())
             case "stop":
                 stop("request")

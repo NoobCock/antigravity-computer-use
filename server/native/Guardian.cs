@@ -426,7 +426,7 @@ namespace Axon {
         [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern bool SetPropW(IntPtr h, string key, IntPtr value);
         readonly JavaScriptSerializer js = new JavaScriptSerializer();
         readonly ToolTip tips = new ToolTip();
-        HudButton stopButton, modeButton;
+        HudButton pauseButton, stopButton, modeButton;
         BarMenu menu;
         // A menu that is closing is already closed to everything that asks.
         bool MenuOpen {get {return menu!=null&&!menu.IsDisposed&&menu.Visible&&!menu.Dismissing;}}
@@ -437,9 +437,10 @@ namespace Axon {
         float visualScale=1;
         // Bar presentation only. None of these grants or changes control.
         string lastReason="";bool ended,releasing,lowTime;DateTime stoppedAt=DateTime.MinValue,releaseChecked;
-        internal float hoverStop,hoverMode,pressStop,pressMode;internal int pressedButton;
+        internal float hoverPause,hoverStop,hoverMode,pressPause,pressStop,pressMode;internal int pressedButton;
         Image hostIcon;string hostIconPath="";
-        int shownSlot=-1;
+        int shownSlot=-1,shownPauseSlot=-1;
+        long pausedRemainingTicks;
         readonly System.Windows.Forms.Timer motion=new System.Windows.Forms.Timer();
         static readonly string[] Docks={"top-left","top-centre","top-right","bottom-left","bottom-centre","bottom-right"};
         // Where the person keeps the bar: a dock, or a fraction of the work area.
@@ -486,7 +487,7 @@ namespace Axon {
         readonly bool takeoverPolicy=Environment.GetEnvironmentVariable("AGCU_PERMISSION_MODE")=="takeover";
         bool permanentTakeover;
         long deadline; ulong bootDeadline;
-        bool prompting, registered, normalClose;
+        bool prompting, registered, pauseRegistered, normalClose;
         string StopLatch {get {return Environment.GetEnvironmentVariable("AGCU_STOP_LATCH");}}
         static readonly object outputLock = new object();
         internal static void Emit(object data) { lock(outputLock) { Console.Out.WriteLine(new JavaScriptSerializer().Serialize(data)); Console.Out.Flush(); } }
@@ -509,6 +510,11 @@ namespace Axon {
             ShowInTaskbar=false; StartPosition = FormStartPosition.Manual;
             SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.Opaque,true);
             BackColor=DesktopVisuals.InkSurface;
+            pauseButton=new HudButton(this,1,DesktopVisuals.PauseRect);pauseButton.Visible=false;Controls.Add(pauseButton);pauseButton.Click += delegate {
+                DesktopVisuals.HudModel now=Model();
+                if(now.PauseSlot==1)PauseControl("button");
+                else if(now.PauseSlot==2)ResumeControl("human_resume");
+            };
             stopButton=new HudButton(this,2,DesktopVisuals.StopRect);Controls.Add(stopButton);stopButton.Click += delegate {
                 DesktopVisuals.HudModel now=Model();
                 if(now.Slot==0)return;
@@ -542,6 +548,7 @@ namespace Axon {
                 if(leaseAbandoned)try {ControlFence.Recover();}catch {}
                 registered = RegisterHotKey(Handle, 1, 0x4003, 0x7B);
                 if (!registered) { Emit(new { ev="error", message="Ctrl+Alt+F12 is unavailable; refusing control" }); return false; }
+                pauseRegistered = RegisterHotKey(Handle, 2, 0x4003, 0x7A);
                 // Reinstall the hooks for every activation: Windows can remove a
                 // low-level hook silently after a slow callback, and HooksOk
                 // would still report the original install.
@@ -554,14 +561,14 @@ namespace Axon {
                         ThreadPool.QueueUserWorkItem(delegate { Emergency("escape"); });
                     }
                 };
-                if (!Presence.HooksOk) { Emit(new { ev="error", message="Physical-input monitoring unavailable" }); UnregisterHotKey(Handle,1);Presence.Stop();return false; }
+                if (!Presence.HooksOk) { Emit(new { ev="error", message="Physical-input monitoring unavailable" }); UnregisterHotKey(Handle,1);if(pauseRegistered)UnregisterHotKey(Handle,2);Presence.Stop();return false; }
                 Overlay.Configure(1, "Antigravity", 0); Overlay.Start(true);
                 Overlay.RecordVisuals(recordVisuals);
                 SetState(ControlFence.LatchBlocks(StopLatch)?"stopped":"idle");
                 DismissControls();
                 initialized=true;
                 Emit(new {ev="settings",takeover_mode=takeover.Mode,record_visuals=recordVisuals,permanent_takeover=permanentTakeover});
-                Emit(new { ev="ready", pid=Process.GetCurrentProcess().Id, hotkey=true, presence=true,desktop_context=DesktopContext.Inspect(),clear_stop=true,session_reason=true,remembered_approvals=true,access_tiers=true,prompt_card=true,permanent_takeover=true });
+                Emit(new { ev="ready", pid=Process.GetCurrentProcess().Id, hotkey=true, pause_hotkey=pauseRegistered, presence=true,desktop_context=DesktopContext.Inspect(),clear_stop=true,session_reason=true,remembered_approvals=true,access_tiers=true,prompt_card=true,permanent_takeover=true,pause_resume=true });
                 Thread reader = new Thread(Read); reader.IsBackground = true; reader.Start();
                 return true;
         }
@@ -615,7 +622,7 @@ namespace Axon {
         void ApplyScale(float scale,Screen screen) {
             CancelBody();visualScale=scale;
             ClientSize=new Size((int)Math.Round(DesktopVisuals.HudWidth*scale),(int)Math.Round(DesktopVisuals.HudHeight*scale));
-            stopButton.Place();modeButton.Place();
+            pauseButton.Place();stopButton.Place();modeButton.Place();
             Location=Home(screen.WorkingArea);Present();
         }
         Point Home(Rectangle work) {return HomeFor(dock,work);}
@@ -636,12 +643,16 @@ namespace Axon {
         internal DesktopVisuals.HudModel Model() {
             DesktopVisuals.HudModel m=new DesktopVisuals.HudModel();
             string host=hostName.Length>0?hostName:"Computer Use";
-            m.State=prompting?"asking":state;m.Icon=hostIcon;m.StopHover=hoverStop;m.ModeHover=hoverMode;m.Pressed=pressedButton;m.StopPress=pressStop;m.ModePress=pressMode;m.HighContrast=SystemInformation.HighContrast;
-            if(prompting) {m.Line1="Waiting for your answer";m.Line2="Allow or deny below";m.Hint=true;m.Slot=1;}
+            m.State=prompting?"asking":state;m.Icon=hostIcon;m.PauseHover=hoverPause;m.StopHover=hoverStop;m.ModeHover=hoverMode;m.Pressed=pressedButton;m.PausePress=pressPause;m.StopPress=pressStop;m.ModePress=pressMode;m.HighContrast=SystemInformation.HighContrast;
+            if(prompting) {m.Line1="Waiting for your answer";m.Line2="Allow or deny below";m.Hint=true;m.Slot=1;m.PauseSlot=0;}
             else if(state=="active") {
                 m.Line1=host+" is working";m.Line2=activity.Length>0?activity:"Waiting for the next step";
                 if(lowTime)m.Line2+=" · 1 min left";
-                m.Hint=true;m.Slot=1;
+                m.Hint=true;m.Slot=1;m.PauseSlot=1;
+            }
+            else if(state=="paused") {
+                m.Line1="Paused";m.Line2=rearmLocked?"Inspect cleanup or press Stop":"Click Play to resume, or Stop to end";
+                m.Slot=1;m.PauseSlot=rearmLocked?0:2;
             }
             else if(state=="stopped") {m.Line1="Stopped";m.Line2=releasing?"Still releasing a key or button":StopReason(lastReason);m.Slot=releasing?0:2;}
             else if(ended) {m.Line1="Session ended";m.Line2="The time limit ran out";m.Slot=2;}
@@ -668,8 +679,14 @@ namespace Axon {
                 fade.Interval=16;fade.Tick+=delegate {Step();};
             }
             internal void Place() {float s=owner.visualScale;SetBounds((int)Math.Round(logical.X*s),(int)Math.Round(logical.Y*s),(int)Math.Round(logical.Width*s),(int)Math.Round(logical.Height*s));}
-            float Hover {get {return index==2?owner.hoverStop:owner.hoverMode;} set {if(index==2)owner.hoverStop=value;else owner.hoverMode=value;}}
-            float Pressing {get {return index==2?owner.pressStop:owner.pressMode;} set {if(index==2)owner.pressStop=value;else owner.pressMode=value;}}
+            float Hover {
+                get {return index==1?owner.hoverPause:index==2?owner.hoverStop:owner.hoverMode;}
+                set {if(index==1)owner.hoverPause=value;else if(index==2)owner.hoverStop=value;else owner.hoverMode=value;}
+            }
+            float Pressing {
+                get {return index==1?owner.pressPause:index==2?owner.pressStop:owner.pressMode;}
+                set {if(index==1)owner.pressPause=value;else if(index==2)owner.pressStop=value;else owner.pressMode=value;}
+            }
             // button.hover: the plate arrives over Fast and leaves over FastLeave.
             // button.press: the icon eases to PressScale over Press, and back on release.
             // Both ease out from wherever they are; with motion reduced they are instant.
@@ -696,6 +713,14 @@ namespace Axon {
         }
         void RefreshHud() {
             DesktopVisuals.HudModel m=Model();
+            if(m.PauseSlot!=shownPauseSlot) {
+                shownPauseSlot=m.PauseSlot;
+                pauseButton.Visible=m.PauseSlot!=0;
+                pauseButton.AccessibleName=m.PauseSlot==2?"Resume computer use":"Pause computer use";
+                tips.SetToolTip(pauseButton,m.PauseSlot==2?"Resume computer use · Ctrl+Alt+F11":m.PauseSlot==1?"Pause computer use · Ctrl+Alt+F11":"");
+                pauseButton.Cursor=m.PauseSlot==0?Cursors.Default:Cursors.Hand;
+                if(m.PauseSlot==0){hoverPause=pressPause=0;if(pressedButton==1)pressedButton=0;}
+            }
             if(m.Slot!=shownSlot) {
                 shownSlot=m.Slot;
                 stopButton.AccessibleName=m.Slot==2?"Hide controls":"Stop computer use (Esc)";
@@ -843,7 +868,8 @@ namespace Axon {
         // buttons the right end, copied pixel for pixel, and shrink evenly
         // only when the bar is pressed flatter than they are tall.
         void DrawRigid(Graphics g,double a,double d) {
-            DesktopVisuals.RigidHud(g,bodyPicture,visualScale,a,d,ghostSize.Width/2f,ghostSize.Height/2f,Model().HighContrast);
+            DesktopVisuals.HudModel m=Model();
+            DesktopVisuals.RigidHud(g,bodyPicture,visualScale,a,d,ghostSize.Width/2f,ghostSize.Height/2f,m.HighContrast,m.PauseSlot!=0);
         }
         // The body comes to rest, or is cut short. Handoff: the bar is drawn
         // again first, then the ghost goes.
@@ -1009,6 +1035,11 @@ namespace Axon {
         List<DesktopVisuals.MenuItem> MainMenu() {
             var items=new List<DesktopVisuals.MenuItem>();
             DesktopVisuals.MenuItem head=new DesktopVisuals.MenuItem();head.Kind="head";head.Text="Computer Use";items.Add(head);
+            if(state=="active"&&!prompting) {
+                DesktopVisuals.MenuItem pause=new DesktopVisuals.MenuItem();pause.Id=5;pause.Text="Pause computer use";pause.Note="Ctrl+Alt+F11";items.Add(pause);
+            } else if(state=="paused"&&!rearmLocked) {
+                DesktopVisuals.MenuItem resume=new DesktopVisuals.MenuItem();resume.Id=5;resume.Text="Resume computer use";resume.Note="Ctrl+Alt+F11";items.Add(resume);
+            }
             DesktopVisuals.MenuItem record=new DesktopVisuals.MenuItem();record.Id=1;record.Text="Show bar and glow in recordings";record.Ticks=true;record.Checked=recordVisuals;items.Add(record);
             DesktopVisuals.MenuItem move=new DesktopVisuals.MenuItem();move.Id=2;move.Text="Move bar";move.Note=DockLabel(dock);move.Chevron=true;items.Add(move);
             // One press steps to the next level; the glow changes at once.
@@ -1032,6 +1063,7 @@ namespace Axon {
             else if(id==2){if(MenuOpen)menu.Swap(DockMenu());}
             else if(id==3){glowLevel=glowLevel=="soft"?"medium":glowLevel=="medium"?"bright":"soft";ApplyGlowLevel();SavePreferences();if(MenuOpen)menu.Refresh(MainMenu());}
             else if(id==4){SetPermanentTakeover(!permanentTakeover);if(MenuOpen)menu.Refresh(MainMenu());}
+            else if(id==5){CloseMenu();if(state=="active"&&!prompting)PauseControl("menu");else if(state=="paused")ResumeControl("human_resume");}
             else if(id>=10&&id<10+Docks.Length){CloseMenu();MoveToDock(Docks[id-10]);}
             else if(id==20){CloseMenu();MoveToDock("top-centre");}
         }
@@ -1713,6 +1745,16 @@ namespace Axon {
                 Emit(new {id=id,allowed=true}); return;
             }
             if (op == "capture_end") { captureHidden=false;captureReturn=true;SyncVisibility();captureReturn=false;return; }
+            if (op == "pause") {
+                bool ok = PauseControl("request");
+                Emit(new { id=id, allowed=ok, state=state, error=ok?null:(state=="stopped"?"cannot_pause_stopped":"not_active") });
+                return;
+            }
+            if (op == "resume") {
+                bool ok = ResumeControl("host_resume");
+                Emit(new { id=id, allowed=ok, state=state, error=ok?null:(state=="stopped"?"cannot_resume_stopped":"not_paused") });
+                return;
+            }
             if (op == "activate") {
                 bool accepted=false;
                 if (!rearmLocked && state != "stopped" && state != "paused" && !InputLedger.HasHeld()) {
@@ -1860,12 +1902,47 @@ namespace Axon {
         string FingerprintFor(Dictionary<string,object> m, Dictionary<string,object> a) {
             return ControlFence.Fingerprint(Convert.ToString(m["action_op"]),a,Convert.ToString(m["label"]));
         }
+        internal bool PauseControl(string reason) {
+            if(state=="paused")return true;
+            if(state!="active"||prompting)return false;
+            long now=DateTime.UtcNow.Ticks;
+            pausedRemainingTicks=Math.Max(2*TimeSpan.TicksPerMinute,deadline-now);
+            SetState("paused",reason);
+            return state=="paused";
+        }
+        internal bool ResumeControl(string source) {
+            if(state!="paused"||rearmLocked||ControlFence.LatchBlocks(StopLatch))return false;
+            try {ControlFence.Recover();}catch {}
+            if(InputLedger.HasHeld())return false;
+            if(!String.IsNullOrEmpty(token)) {
+                int sessionMs=ControlContract.Number("session_ms",600000);
+                long maxSpan=(long)sessionMs*TimeSpan.TicksPerMillisecond;
+                long span=pausedRemainingTicks>0?Math.Max(pausedRemainingTicks,maxSpan):maxSpan;
+                long now=DateTime.UtcNow.Ticks;
+                long nextDeadline=now+Math.Min(span,maxSpan);
+                ulong nextBoot=NativeDeadline.Create(nextDeadline,now,NativeDeadline.GetTickCount64(),sessionMs);
+                if(nextBoot==0)return false;
+                deadline=nextDeadline;bootDeadline=nextBoot;
+                SetState("active",source);
+                if(state=="active")Emit(new {ev=source=="host_resume"?"host_resume":"human_resume",state="active"});
+                return state=="active";
+            }
+            SetState("idle",source);
+            if(state=="idle")Emit(new {ev=source=="host_resume"?"host_resume":"human_resume",state="idle"});
+            return state=="idle";
+        }
         protected override void WndProc(ref Message m) {
-            if (m.Msg==0x0312) Emergency("hotkey");
+            if (m.Msg==0x0312) {
+                if ((int)m.WParam==2) {
+                    if(state=="active"&&!prompting)PauseControl("hotkey");
+                    else if(state=="paused")ResumeControl("human_resume");
+                } else Emergency("hotkey");
+            }
             base.WndProc(ref m);
         }
         protected override void OnClosed(EventArgs e) {
             if (registered) UnregisterHotKey(Handle,1);
+            if (pauseRegistered) UnregisterHotKey(Handle,2);
             LiquidGlassPackageClient.Close();motion.Dispose();
             CursorSafety.Close();Presence.Stop(); Overlay.Stop(); InputLease.Release(); base.OnClosed(e);
         }

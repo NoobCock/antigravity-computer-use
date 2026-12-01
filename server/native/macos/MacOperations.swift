@@ -526,21 +526,24 @@ func macContractTest() throws {
     }
     let iconAssets = try MacPhosphorIcon.validateAssets()
     guard iconAssets == 5 else { throw AxonError("contract_test_failed", "Official HUD icon inventory differs.") }
-    // The bar says what Guardian.cs Model() says, in every state; no Pause,
-    // no Resume and no Re-arm anywhere; Stop and Settings sit where Windows has them.
+    // The bar says what Guardian.cs Model() says, in every state; Pause/Play
+    // sits at pauseRect while active/paused, and Stop and Settings sit where Windows has them.
     let working = MacBarModel.make(state: "active", prompting: false, host: "Antigravity", activity: "Clicking", lowTime: true, reason: "", ended: false)
+    let pausedBar = MacBarModel.make(state: "paused", prompting: false, host: "Antigravity", activity: "", lowTime: false, reason: "button", ended: false)
     let asking = MacBarModel.make(state: "active", prompting: true, host: "Antigravity", activity: "", lowTime: false, reason: "", ended: false)
     let stopped = MacBarModel.make(state: "stopped", prompting: false, host: "Antigravity", activity: "", lowTime: false, reason: "button", ended: false)
     let readyBar = MacBarModel.make(state: "idle", prompting: false, host: "", activity: "", lowTime: false, reason: "", ended: false)
     let ran = MacBarModel.make(state: "idle", prompting: false, host: "Antigravity", activity: "", lowTime: false, reason: "", ended: true)
-    let all = [working, asking, stopped, readyBar, ran]
-    guard working.line1 == "Antigravity is working", working.line2 == "Clicking · 1 min left", working.slot == 1, working.hint,
-          asking.state == "asking", asking.line1 == "Waiting for your answer", asking.slot == 1,
-          stopped.line1 == "Stopped", stopped.line2 == "You pressed Stop", stopped.slot == 2, !stopped.hint,
+    let nonPaused = [working, asking, stopped, readyBar, ran]
+    guard working.line1 == "Antigravity is working", working.line2 == "Clicking · 1 min left", working.slot == 1, working.pauseSlot == 1, working.hint,
+          pausedBar.state == "paused", pausedBar.line1 == "Paused", pausedBar.slot == 1, pausedBar.pauseSlot == 2, !pausedBar.hint,
+          asking.state == "asking", asking.line1 == "Waiting for your answer", asking.slot == 1, asking.pauseSlot == 0,
+          stopped.line1 == "Stopped", stopped.line2 == "You pressed Stop", stopped.slot == 2, stopped.pauseSlot == 0, !stopped.hint,
           readyBar.line1 == "Computer Use is ready", readyBar.slot == 2, ran.line1 == "Session ended", ran.state == "ended",
-          !all.contains(where: { m in ["pause", "resume", "re-arm"].contains(where: { (m.line1 + m.line2).lowercased().contains($0) }) }),
-          MacBarArt.stateColor("stopped") == MacDesign.rose, MacBarArt.stateColor("asking") == MacDesign.amber,
-          MacBarArt.width == 440, MacBarArt.height == 48, MacBarArt.stopRect == CGRect(x: 345, y: 2, width: 44, height: 44),
+          !nonPaused.contains(where: { m in ["re-arm"].contains(where: { (m.line1 + m.line2).lowercased().contains($0) }) }),
+          MacBarArt.stateColor("stopped") == MacDesign.rose, MacBarArt.stateColor("asking") == MacDesign.amber, MacBarArt.stateColor("paused") == MacDesign.amber,
+          MacBarArt.width == 440, MacBarArt.height == 48, MacBarArt.pauseRect == CGRect(x: 301, y: 2, width: 44, height: 44),
+          MacBarArt.stopRect == CGRect(x: 345, y: 2, width: 44, height: 44),
           MacBarArt.modeRect == CGRect(x: 394, y: 2, width: 44, height: 44), MacMenuArt.width == 312, MacMenuArt.radius == 12,
           MacBarModel.activityWords("drag") == "Dragging", MacBarModel.activityWords("observe") == "Reading the screen" else {
         throw AxonError("contract_test_failed", "Mac bar words, states or geometry differ from Guardian.cs.")

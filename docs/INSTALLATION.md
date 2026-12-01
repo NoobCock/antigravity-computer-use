@@ -88,7 +88,7 @@ Sidecar installations default to host-managed mode; to opt into host-managed mod
 
 This does not read or change Antigravity's Turbo preset. The host agent is responsible for required user/sensitive-effect review before running the script. Broad terminal grants grant broad desktop authority. Native identity, frame, budget, watchdog and Stop checks remain active. The mode is fixed deployment configuration, not a model-controlled action flag.
 
-Normal physical mouse and keyboard activity never pauses the agent, and there is no Pause or Resume. Esc, Ctrl+Alt+F12 or the bar's Stop ends the task at once; the next `ready` starts a fresh task. Never restart a service to bypass Stop. Windows virtual desktops share one mouse, keyboard and active screen capture.
+Normal physical mouse and keyboard activity never pauses the agent automatically. Use the bar's **Pause** button (`Ctrl+Alt+F11`, or `pause` / `resume` from the CLI) to suspend automation temporarily and **Play** to continue in place with the running service, task token and app approvals intact. Esc, Ctrl+Alt+F12 or the bar's **Stop** ends the task at once; the next `ready` starts a fresh task. Never restart a service to bypass Stop. Windows virtual desktops share one mouse, keyboard and active screen capture.
 
 ## Recording the visible controls
 

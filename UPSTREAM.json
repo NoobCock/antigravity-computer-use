@@ -264,7 +264,7 @@
     },
     {
       "path": "server/runtime.mjs",
-      "sha256": "3dbb73cb06b7287da322e3f5b930ff572d6234db128ff4e0c61cab6e4446f7a5"
+      "sha256": "1d67c87e037515498d3a6b49af2e43fdc0d58b0d3ae01da517d354eef7f09066"
     },
     {
       "path": "server/mcp.mjs",
@@ -272,11 +272,11 @@
     },
     {
       "path": "server/guardian.mjs",
-      "sha256": "6bd10b5da56d6b42c45877275396de518e394d3ce58f29c69a523eda5ca6d8df"
+      "sha256": "19672438e1799629f75565bce689182d7460f2377250a62cbd0e7fdfe9764269"
     },
     {
       "path": "server/native/Guardian.cs",
-      "sha256": "ac731ee86f21e2021c9a1774df146863ed57f114b8f7c4fc8ae39d8c0a47f8ca"
+      "sha256": "128f31471c70e715dd30d4ba6f8da3cf2040f493b0d561b26ec27e219ad5c21f"
     },
     {
       "path": "server/native/CursorSafety.cs",
@@ -284,7 +284,7 @@
     },
     {
       "path": "server/native/DesktopVisuals.cs",
-      "sha256": "65c497c05205eb7c3cc4111f6ef29a3fba92b51c134c3f904eb0ddbf048554d3"
+      "sha256": "e87c262d9d1527d4e75656309b9e7d5c42c762274d4f51a008d6b9b165c0bbab"
     },
     {
       "path": "server/native/Glow.cs",
@@ -308,15 +308,15 @@
     },
     {
       "path": "server/desktop-service.mjs",
-      "sha256": "627bbc248108cb7a15f5c434c9268e9495bb2bd0366726a7d2c45d0b4691fa7e"
+      "sha256": "7c443def3974d3a724bb35701e51e80be49153dc43ea3d876ae48a69de2ffe5b"
     },
     {
       "path": "server/desktop-tools.mjs",
-      "sha256": "5c44a1ec01e352ec77ba1b76e759ff4fbb45058a038c644c907c6cfd764713f4"
+      "sha256": "6247f2085107c8a575fa70c9f04c38952f2c6792177df19f4af842b4e9696681"
     },
     {
       "path": "scripts/desktop.mjs",
-      "sha256": "fa2307c07f769e1f251b64f20ded13095e1dc3c3a3525334eb241e7cb090661c"
+      "sha256": "9cd18d57d27e1082e327023e3b03ee429fcbe3b594485b888645f34940865d79"
     },
     {
       "path": "server/version.mjs",
@@ -384,7 +384,7 @@
     },
     {
       "path": "tests/core.test.mjs",
-      "sha256": "ab9c0db83e53d8f982b64f5d176a5542d7dc1e906f421618503be232b756a98a"
+      "sha256": "1efaab44b774622a9931fff706afa5c6d2f86983cbeedcc5031a798df830aa7b"
     },
     {
       "path": "tests/workflow.test.mjs",
@@ -584,15 +584,15 @@
     },
     {
       "path": "server/native/macos/MacGuardian.swift",
-      "sha256": "646a08fde396a87fd0e7a41c5cc7d5b6c21b28b8e55e6a2d94e68d49749f0e0a"
+      "sha256": "12f8754907b9f321e35742169e248456487d9a2fe5f963d35c634a112342e963"
     },
     {
       "path": "server/native/macos/MacOperations.swift",
-      "sha256": "9a67f03b07fdfb2f20626efdec42976ffe2b7250dbcf0a7237a09d89b9b7bb0d"
+      "sha256": "a03d473b820aadc755180ad5d8f5921e081fcfa3ae3dd041c563f6c4679e05ab"
     },
     {
       "path": "server/native/macos/MacVisuals.swift",
-      "sha256": "0d5ff64c9370c295243116b30764480de64269355849180586251e8070f495e2"
+      "sha256": "614166b680de2e9713c386eab086a79984799eeb9216e014b84b225de6ebabfd"
     },
     {
       "path": "server/native/macos/PrivateStorage.swift",
@@ -616,7 +616,7 @@
     },
     {
       "path": "skills/computer-use/SKILL.md",
-      "sha256": "d87c6d58cc64397a8bb3534ac29673820c6534f326108139eab9d8cee631e901"
+      "sha256": "15f4606ac2540334e409710c8a6af31b2a12c9be29731fe5bc1cef71a815b168"
     },
     {
       "path": "docs/MACOS.md",
@@ -672,7 +672,7 @@
     },
     {
       "path": "tests/lifecycle.test.mjs",
-      "sha256": "ad85059970b20728357e2f10588197224f196181cc212dc984d7a93685086010"
+      "sha256": "bdcd7370d05ef881312250ef2e3d881cd188b1acda61485dade9666f8b3ce7f0"
     },
     {
       "path": "server/native/GuardCleanup.cs",
@@ -724,7 +724,7 @@
     },
     {
       "path": "server/recovery.mjs",
-      "sha256": "6c1c49f6a736615ed32a62583021ce96d0e79ec2f03dfdd6bb3709a44e428728"
+      "sha256": "8534781111ca7d039c53f5ecf75274c2880b09e2fcdaeafc1c282542efd62f74"
     },
     {
       "path": "scripts/qualify-guardian-desktop.mjs",
@@ -900,11 +900,11 @@
     },
     {
       "path": "tests/stop-acknowledgement.test.mjs",
-      "sha256": "cb27f24e7b99f33bc2d2967af13133b9a2c703d95f1e2fb56a7bdd69dfdd155d"
+      "sha256": "6aa97276ef6eb118e7bbaeb5059270bc68ba0806c823ab4970197d1dfa495235"
     },
     {
       "path": "server/task-ownership.mjs",
-      "sha256": "2c98af83e9aef649513aa3f0a787b2eaf11f90d160e67b92c2a3cfa70c239f5e"
+      "sha256": "d038864bd99fd021775e9000233a40e568ec41a7f4d86e239f87cf1c9fff068c"
     },
     {
       "path": "tests/task-ownership.test.mjs",
@@ -968,7 +968,7 @@
     },
     {
       "path": "tests/fork-improvements.test.mjs",
-      "sha256": "cdfbbebdac6a60f4df9fc891f30f491f868a73971e87cec320592ff629f0e907"
+      "sha256": "0b88d5169a889fafd0ee54c63bf1ea35191d541745f7e9a3d55a5b31e2696c9b"
     }
   ],
   "external_files": [
