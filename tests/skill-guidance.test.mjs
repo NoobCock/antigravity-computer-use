@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {MAX_CHAIN_STEPS} from '../server/desktop-tools.mjs';
 import {describeCommand} from '../scripts/desktop.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -55,7 +56,9 @@ test('every command example in the computer-use skill parses with the real CLI',
   assert(examples.some(([command, ...rest]) => command === 'run' && rest.includes('wait')), 'a batch example must end with a wait');
   for (const [command, ...rest] of examples) {
     const schema = describeCommand(command).inputSchema;
-    const args = command === 'run' ? parseRunArguments(schema, rest, describeCommand) : parseArguments(schema, rest);
+    const args = command === 'run' ? parseRunArguments(schema, rest, describeCommand)
+      : command === 'chain' ? parseRunArguments(schema, rest, describeCommand, {maxSteps: MAX_CHAIN_STEPS})
+      : parseArguments(schema, rest);
     assert.equal(typeof args, 'object', command);
   }
   assert.doesNotMatch(skill, /describe move drag scroll run/);

@@ -75,11 +75,12 @@ test('the runtime binds the caller to the task and clears it on stop',async()=>{
   assert.equal(runtime.callerHost,null,'stop clears the caller before anything else');
 });
 
-test('the native gate reports the kernel-verified client chain once',{skip:process.platform!=='win32'},async()=>{
+test('the native gate reports the kernel-verified client chain once',{skip:process.platform!=='win32'},async(t)=>{
   const {Driver}=await import('../server/driver.mjs');
   const driver=new Driver();
   try{
-    await driver.start();
+    try{await driver.start();}
+    catch(error){if(error?.code==='desktop_context_unavailable'){t.skip('requires an interactive input desktop');return;}throw error;}
     const opened=(await driver.call('caller_gate_open',{})).result;
     assert.match(opened.pipe,/^\\\\\.\\pipe\\AGCU\.Gate\.[a-f0-9]{32}$/);
     const nonce=await new Promise((resolve,reject)=>{let buffer='';const socket=net.createConnection(opened.pipe);socket.setEncoding('utf8');socket.on('data',chunk=>{buffer+=chunk;if(buffer.includes('\n')){socket.destroy();resolve(buffer.trim());}});socket.on('error',reject);});

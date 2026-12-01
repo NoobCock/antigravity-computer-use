@@ -22,26 +22,19 @@ Use the matching window handle for `snapshot`. If the task calls for opening a k
 Replace APP with the executable or app bundle. On macOS an app name such as `TextEdit` also works.
 Use the returned frame directly. Use plain `ready` for a readiness check or human handoff.
 
-Keep the returned `task_token` private. Append each command to the returned `task_command_prefix`. Do not call
-`status` before `ready`; `ready` already reports the state you need.
-Alternatively, append `--task <task_token>` to
-all subsequent task commands, including `ready` after a human handoff and
-`end`. For example:
+Keep `task_token` private and pass `--session-handle <session_handle>` on later `ready` calls in this conversation. Append each command to `task_command_prefix`. Do not call
+`status` before `ready`; `ready` reports the state you need.
+For uninterrupted automation, run `takeover enable --reason 'Continuous task'` once (or click **Takeover** on a prompt card).
+Or append `--task <task_token>` to subsequent task commands (including `ready` after handoff and `end`):
 
 `{{DESKTOP_COMMAND}} snapshot --task <task_token> --hwnd <observed-window>`
 
-On `task_owned`, wait for the owning task to finish. Never fetch another
-conversation's token or issue End on its behalf. Status, app discovery and
-emergency Stop remain available without the task token. After successful End,
-discard the old token; a new task starts with `ready` without `--task`.
-If your own task is orphaned with zero grants and no input held, and you lost its token, use `stop` or the bar’s Stop.
-A lost response does not justify replaying an input action.
+On `task_owned`, wait for the owning task to finish; never fetch another conversation's token or End on its behalf. `status`, `apps`, `takeover` and `stop` work without `--task`. After `end`, discard the old token.
+If your own task is orphaned with zero grants and no input held, use `stop` or the bar’s Stop. Never replay input after a lost response.
 
-- If the combined call returned an error, follow its recovery. On plain `ready:true`, use `apps` or `launch --observe` to find the target.
-- If `ready:false`, perform only the returned `next_action`, then stop or wait as instructed. Do not invent a recovery path.
-- Every blocked reply carries a `recovery` object (`actor`, the exact `command` or a `reason`, and `safe_when`). Follow it instead of guessing.
-- `human_start_on_visible_desktop`: ask the human to open **`{{CONTROLLER_START}}`** once on their normal desktop. Do not switch desktops or repeatedly start helpers.
-  If controls still fail, collect diagnostics and report the incident instead of inventing another launch method.
+- On error, follow its `recovery` object (`actor`, `command`/`reason`, `safe_when`). On `ready:true`, use `apps` or `launch --observe`.
+- If `ready:false`, perform only `next_action`, then stop or wait. Do not invent a recovery path.
+- `human_start_on_visible_desktop`: ask the human to open **`{{CONTROLLER_START}}`** once on their normal desktop. Do not switch desktops or repeatedly start helpers; if controls fail, run `diagnostics` and report.
 - If the launcher fails, report its exact error and stop.
 
 ## The loop
@@ -67,21 +60,21 @@ H/F/N are the observed handle, frame and index. Brackets mark optional flags.
 | `key` | `--hwnd H --observation-id F --keys CHORD --risk routine --reason TEXT [--index N] [--image]`; the flag is `--keys`, also inside `run --step key` |
 | `set_value` | `--hwnd H --observation-id F --name TEXT --role Edit --text VALUE --risk routine --reason TEXT`; or `--index N` |
 | `file_dialog` | `--hwnd OWNER --observation-id F --path FILE --action open` (or `save`) `--entry-method clipboard --reason TEXT` |
-| `run` | `--hwnd H --observation-id F --reason TEXT --step COMMAND` followed by that step's flags; repeat at most 8 times, omitting per-step owner/frame. Add `--images all` before the first step for per-step images |
+| `run` | `--hwnd H --observation-id F --reason TEXT --step COMMAND ...`; up to 8 steps (`--images all` before first step keeps per-step images) |
+| `chain` | `--hwnd H --observation-id F --reason TEXT --step COMMAND ...`; 1–24 fast continuous steps (menus, dropdowns, shortcuts, `sleep`) before one final observation |
+| `sleep` | `--hwnd H [--observation-id F] --ms 10..5000 --reason TEXT`; short pause (standalone or `--step sleep --ms 80`) |
+| `takeover` | `[status\|enable\|disable] [--reason TEXT]`; one-time confirmation for permanent takeover (`Esc`/`Stop` still halts) |
 | `wait` | `--hwnd H --until TEXT --timeout-ms 30000 --reason TEXT [--abort-on 'Failed,Cancelled'] [--image]`; or `--until-gone OBSERVED_TEXT` in place of `--until` |
 | `burst` | `--hwnd H --frames 6 --interval-ms 150 --reason TEXT` captures a short sequence |
 | `wait_change` | `--hwnd H --observation-id F --timeout-ms 30000 --reason TEXT` |
 | `close_window` | `--hwnd H --reason TEXT` |
 | `end`, `status` | No arguments |
 
-- **Tree first.** Read the returned `tree`; it answers most questions.
-  **Open the actual `image.path` with the host image viewer** only when you need pixel coordinates, when you are making a visual claim (layout, rendering, colour, image content), or when the tree cannot answer.
-  Each image view costs a full model turn. Agent Manager's `read_file` can view its JPEGs. JSON, a reconstructed picture or an accessibility label does not prove visual behavior. Report an unavailable image viewer.
-- Every action consumes its `observation_id` and returns a **fresh frame and tree**. Use that reply directly. Do not take another snapshot merely to get a frame you already have.
-  Pixel targets require a fresh viewed image. Ordinary named actions are tree-only; add `--image` when pixels or visual verification are needed.
-- Combine predictable steps in one bounded `run` with 1–8 `--step` groups. For dozens to hundreds of steps, compute the steps with a script, then run them with `plan`, never one `run` per model turn.
-- An app’s “Posted” confirmation or View link confirms publication. A feed can lag after a successful post. Never publish again because a list has not refreshed.
-- Never guess an observation id, index or pixel position across a layout change. Never replay an input action after a lost reply or `delivery_unknown:true`.
+- **Tree first.** Read `tree` first; open `image.path` with the host image viewer (`read_file`) only for pixel coordinates, visual claims, or when the tree cannot answer. Each image view costs a model turn; JSON or labels alone do not prove visual behavior.
+- Every action consumes its `observation_id` and returns a **fresh frame and tree**—use it directly without taking a redundant snapshot. Pixel targets require a fresh viewed image; add `--image` to named actions when needed.
+- **Chain multi-step UI sequences before thinking.** Batch menus, dropdowns, shortcuts and forms in one `chain` (1–24 `--step` groups, e.g. `File -> sleep 80 -> Export -> sleep 80 -> PNG`); open popup menus index under the same `hwnd`. Keep thoughts to 1–2 short sentences.
+- Combine predictable steps in `run` (1–8 `--step` groups) or `chain` (1–24). For dozens to hundreds of steps, compute the steps with a script, then run them with `plan`, never one `run` per model turn.
+- Never publish twice because a feed lags after a “Posted”/View confirmation. Never guess an `observation_id`, index or pixel across layout changes, or replay input after `delivery_unknown:true`.
 
 For a dev-build smoke test, use `ready --launch`, one `run --images all` with the observed controls, then `close_window` on the disposable window and `end`.
 
@@ -91,6 +84,7 @@ Examples only: replace handles, frames, indexes, names and paths with values fro
 {{DESKTOP_COMMAND}} click --hwnd 123 --observation-id FRAME --name Settings --role Button --risk routine --reason 'Open observed settings' --max-nodes 500
 {{DESKTOP_COMMAND}} run --hwnd 123 --observation-id FRAME --reason 'Import, start and wait' --step click --name 'Choose files' --role Button --risk routine --step file_dialog --path 'OBSERVED_FILE_PATH' --action open --entry-method clipboard --settle-ms 600 --step click --name Start --role Button --risk routine --step wait --until 'Done' --timeout-ms 30000
 {{DESKTOP_COMMAND}} set_value --hwnd 123 --observation-id FRAME --index 9 --text 'Sample' --risk routine --reason 'Set the observed field'
+{{DESKTOP_COMMAND}} chain --hwnd 123 --observation-id FRAME --reason 'Open File -> Export -> PNG' --step click --name File --role MenuItem --step sleep --ms 80 --step click --name Export --role MenuItem --step sleep --ms 80 --step click --name PNG --role MenuItem
 {{DESKTOP_COMMAND}} run --hwnd 123 --observation-id FRAME --reason 'Pick a colour and draw two curves' --step click --name Green --role ListItem --risk routine --step drag --points '[[300,500],[360,470],[430,480],[500,450]]' --risk routine --step drag --points '[[300,560],[380,530],[460,545]]' --risk routine
 ```
 

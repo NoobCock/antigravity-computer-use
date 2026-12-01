@@ -27,7 +27,7 @@ export function verifyPayload(folder,manifest,{installed=false}={}){
 }
 
 export async function quickInstall({bundle,home=os.homedir(),target,permissionMode,dependencies}={}){
- if(permissionMode!=null&&!['standalone','host-managed'].includes(permissionMode))throw Error('Invalid installation permission mode.');
+ if(permissionMode!=null&&!['standalone','host-managed','takeover'].includes(permissionMode))throw Error('Invalid installation permission mode.');
  bundle=path.resolve(bundle);const manifest=read(path.join(bundle,'bundle-manifest.json'));verifyPayload(bundle,manifest);
  const dep=dependencies||{
   ...await import(pathToFileURL(path.join(bundle,'scripts/install.mjs')).href),
@@ -40,7 +40,7 @@ export async function quickInstall({bundle,home=os.homedir(),target,permissionMo
   const release=path.resolve(current.release),root=path.resolve(current.target),saved=read(path.join(release,'bundle-manifest.json'));
   if(saved.build_id===manifest.build_id){
    const relative=path.relative(root,release);if(!relative.startsWith('releases'+path.sep)||relative.split(path.sep).includes('..'))throw Error('Installed release is outside its private release folder.');
-   if(!['standalone','host-managed'].includes(current.permission_mode))throw Error('Invalid installed permission mode.');
+   if(!['standalone','host-managed','takeover'].includes(current.permission_mode))throw Error('Invalid installed permission mode.');
    // Use the downloaded, verified helper rather than trusting an existing EXE.
    dep.storageOperation('verify-tree',root,{helper:path.join(bundle,'bin/StorageGuard.exe')});
    const count=verifyPayload(release,manifest,{installed:true});

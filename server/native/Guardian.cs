@@ -51,14 +51,33 @@ namespace Axon {
         }
         internal static Dictionary<string, object> Identity(long hwnd) {
             int pid = WindowProcess(new IntPtr(hwnd));
-            if (pid <= 0) throw new AxonError("window_not_found", "Window closed.", null);
+            IntPtr h = new IntPtr(hwnd);
+            if (pid <= 0 || h == IntPtr.Zero || !Native.IsWindow(h)) throw new AxonError("window_not_found", "Window closed.", null);
             using (Process p=Process.GetProcessById(pid)) {
                 string exe=p.MainModule.FileName;
+                string procName=p.ProcessName;
                 string started=p.StartTime.ToUniversalTime().Ticks.ToString();
-                Native.RECT r; Native.GetWindowRect(new IntPtr(hwnd),out r); Native.POINT cursor; Native.GetCursorPos(out cursor);
-                StringBuilder windowClass=new StringBuilder(256);Native.GetClassName(new IntPtr(hwnd),windowClass,windowClass.Capacity);
-                return new Dictionary<string, object> { {"class",windowClass.ToString()},{"root",Native.GetAncestor(new IntPtr(hwnd),2).ToInt64()},{"owner",Native.GetWindowRel(new IntPtr(hwnd),4).ToInt64()},{"cursor",new int[]{cursor.X,cursor.Y}},{"visible",Native.IsWindowVisible(new IntPtr(hwnd))},{"cloaked",Native.IsCloaked(new IntPtr(hwnd))},{"overlay",Overlay.IsAnyOverlayWindow(new IntPtr(hwnd))},{"rect",new int[]{r.Left,r.Top,r.Right-r.Left,r.Bottom-r.Top}}, {"hwnd",hwnd}, {"pid",pid}, {"path",exe},
-                    {"started",started}, {"key",pid+":"+started+":"+exe.ToLowerInvariant()} };
+                Native.RECT r; Native.GetWindowRect(h,out r); Native.POINT cursor; Native.GetCursorPos(out cursor);
+                StringBuilder windowClass=new StringBuilder(256);Native.GetClassName(h,windowClass,windowClass.Capacity);
+                StringBuilder titleBuf=new StringBuilder(512);Native.GetWindowTextW(h,titleBuf,titleBuf.Capacity);
+                string cls=windowClass.ToString(),title=titleBuf.ToString();
+                bool visible=Native.IsWindowVisible(h),minimized=Native.IsIconic(h),cloaked=Native.IsCloaked(h),overlay=Overlay.IsAnyOverlayWindow(h);
+                long root=Native.GetAncestor(h,2).ToInt64();
+                bool otherDesktop=cloaked && Overlay.OnCurrentDesktop(h)==0;
+                int rw=r.Right-r.Left,rh=r.Bottom-r.Top;
+                bool listed=root==hwnd && !overlay && (visible || minimized || (cloaked && title.Length>0 && rw>=40 && rh>=40));
+                if(title.Length==0 && cls=="#32768") title="[menu]";
+                else if(title.Length==0 && cls=="ComboLBox") title="[dropdown list]";
+                return new Dictionary<string, object> {
+                    {"class",cls},{"title",title},{"process",procName},
+                    {"root",root},{"owner",Native.GetWindowRel(h,4).ToInt64()},
+                    {"cursor",new int[]{cursor.X,cursor.Y}},
+                    {"visible",visible},{"minimized",minimized},{"cloaked",cloaked},{"other_desktop",otherDesktop},
+                    {"foreground",Native.GetForegroundWindow()==h},{"listed",listed},
+                    {"overlay",overlay},{"rect",new int[]{r.Left,r.Top,rw,rh}},
+                    {"hwnd",hwnd}, {"pid",pid}, {"path",exe},
+                    {"started",started}, {"key",pid+":"+started+":"+exe.ToLowerInvariant()}
+                };
             }
         }
         static object Canonical(object value) {
@@ -184,7 +203,8 @@ namespace Axon {
         }
         internal static bool SameKeyboardWindow(IntPtr expected,IntPtr actual) {
             return KeyboardTargetPolicy.Same(expected.ToInt64(),actual.ToInt64(),
-                Native.GetAncestor(expected,2).ToInt64(),Native.GetAncestor(actual,2).ToInt64());
+                Native.GetAncestor(expected,2).ToInt64(),Native.GetAncestor(actual,2).ToInt64())
+                || Native.SameAppPopupWindow(expected,actual);
         }
         internal static void CheckKeyboard() {
             CheckOwnedDialog();
@@ -463,6 +483,8 @@ namespace Axon {
         readonly List<Process> workers=new List<Process>();
         readonly object workerLock=new object();
         readonly bool hostManaged=Environment.GetEnvironmentVariable("AGCU_PERMISSION_MODE")=="host-managed";
+        readonly bool takeoverPolicy=Environment.GetEnvironmentVariable("AGCU_PERMISSION_MODE")=="takeover";
+        bool permanentTakeover;
         long deadline; ulong bootDeadline;
         bool prompting, registered, normalClose;
         string StopLatch {get {return Environment.GetEnvironmentVariable("AGCU_STOP_LATCH");}}
@@ -538,8 +560,8 @@ namespace Axon {
                 SetState(ControlFence.LatchBlocks(StopLatch)?"stopped":"idle");
                 DismissControls();
                 initialized=true;
-                Emit(new {ev="settings",takeover_mode=takeover.Mode,record_visuals=recordVisuals});
-                Emit(new { ev="ready", pid=Process.GetCurrentProcess().Id, hotkey=true, presence=true,desktop_context=DesktopContext.Inspect(),clear_stop=true,session_reason=true,remembered_approvals=true,access_tiers=true,prompt_card=true });
+                Emit(new {ev="settings",takeover_mode=takeover.Mode,record_visuals=recordVisuals,permanent_takeover=permanentTakeover});
+                Emit(new { ev="ready", pid=Process.GetCurrentProcess().Id, hotkey=true, presence=true,desktop_context=DesktopContext.Inspect(),clear_stop=true,session_reason=true,remembered_approvals=true,access_tiers=true,prompt_card=true,permanent_takeover=true });
                 Thread reader = new Thread(Read); reader.IsBackground = true; reader.Start();
                 return true;
         }
@@ -941,6 +963,7 @@ namespace Axon {
                 // A saved "smart" takeover preference from an older build is
                 // ignored; the next save rewrites it as manual.
                 recordVisuals=prefs.ContainsKey("record_visuals")&&Convert.ToBoolean(prefs["record_visuals"]);
+                if(prefs.ContainsKey("permanent_takeover")&&Convert.ToBoolean(prefs["permanent_takeover"]))permanentTakeover=true;
                 string saved=prefs.ContainsKey("bar_dock")?Convert.ToString(prefs["bar_dock"]):null;
                 if(saved=="free") {
                     double x=Convert.ToDouble(prefs["bar_x"],System.Globalization.CultureInfo.InvariantCulture),y=Convert.ToDouble(prefs["bar_y"],System.Globalization.CultureInfo.InvariantCulture);
@@ -950,10 +973,17 @@ namespace Axon {
                 string level=prefs.ContainsKey("glow_brightness")?Convert.ToString(prefs["glow_brightness"]):null;
                 if(level=="soft"||level=="medium"||level=="bright")glowLevel=level;
             }catch {}
+            try {if(Approvals().PermanentTakeover)permanentTakeover=true;}catch {}
             ApplyGlowLevel();
         }
         void SavePreferences() {
-            try {string file=PreferenceFile,temp=file+".tmp";File.WriteAllText(temp,js.Serialize(new {takeover_mode=takeover.Mode,record_visuals=recordVisuals,bar_dock=dock,bar_x=dockX,bar_y=dockY,glow_brightness=glowLevel}));AtomicFile.Publish(temp,file);}catch {Emit(new {ev="visual_warning",message="Could not save control preference"});}
+            try {string file=PreferenceFile,temp=file+".tmp";File.WriteAllText(temp,js.Serialize(new {takeover_mode=takeover.Mode,record_visuals=recordVisuals,permanent_takeover=permanentTakeover,bar_dock=dock,bar_x=dockX,bar_y=dockY,glow_brightness=glowLevel}));AtomicFile.Publish(temp,file);}catch {Emit(new {ev="visual_warning",message="Could not save control preference"});}
+        }
+        void SetPermanentTakeover(bool enabled) {
+            permanentTakeover=enabled;
+            try {Approvals().PermanentTakeover=enabled;Approvals().Save(ApprovalFile);}catch {}
+            SavePreferences();
+            Emit(new {ev="settings",takeover_mode=takeover.Mode,record_visuals=recordVisuals,permanent_takeover=permanentTakeover});
         }
         void ApplyRecordingPreference() {
             // Unlike the recording chrome, permission dialogs always remain excluded.
@@ -962,7 +992,7 @@ namespace Axon {
         }
         void ChangeRecordingPreference() {
             recordVisuals=!recordVisuals;ApplyRecordingPreference();Overlay.RecordVisuals(recordVisuals);if(ghost!=null&&!ghost.IsDisposed)ghost.Recordable(recordVisuals);SavePreferences();
-            Emit(new {ev="settings",takeover_mode=takeover.Mode,record_visuals=recordVisuals});
+            Emit(new {ev="settings",takeover_mode=takeover.Mode,record_visuals=recordVisuals,permanent_takeover=permanentTakeover});
         }
         // The Settings menu. It opens from the Settings button, belongs to
         // the bar and never outlives it.
@@ -983,6 +1013,7 @@ namespace Axon {
             DesktopVisuals.MenuItem move=new DesktopVisuals.MenuItem();move.Id=2;move.Text="Move bar";move.Note=DockLabel(dock);move.Chevron=true;items.Add(move);
             // One press steps to the next level; the glow changes at once.
             DesktopVisuals.MenuItem bright=new DesktopVisuals.MenuItem();bright.Id=3;bright.Text="Glow brightness";bright.Note=glowLevel=="bright"?"Bright":glowLevel=="medium"?"Medium":"Soft";items.Add(bright);
+            DesktopVisuals.MenuItem perm=new DesktopVisuals.MenuItem();perm.Id=4;perm.Text="Permanent takeover (no prompts)";perm.Ticks=true;perm.Checked=permanentTakeover;items.Add(perm);
             DesktopVisuals.MenuItem rule=new DesktopVisuals.MenuItem();rule.Kind="rule";items.Add(rule);
             DesktopVisuals.MenuItem foot=new DesktopVisuals.MenuItem();foot.Kind="foot";items.Add(foot);
             return items;
@@ -1000,6 +1031,7 @@ namespace Axon {
             if(id==1){ChangeRecordingPreference();if(MenuOpen)menu.Refresh(MainMenu());}
             else if(id==2){if(MenuOpen)menu.Swap(DockMenu());}
             else if(id==3){glowLevel=glowLevel=="soft"?"medium":glowLevel=="medium"?"bright":"soft";ApplyGlowLevel();SavePreferences();if(MenuOpen)menu.Refresh(MainMenu());}
+            else if(id==4){SetPermanentTakeover(!permanentTakeover);if(MenuOpen)menu.Refresh(MainMenu());}
             else if(id>=10&&id<10+Docks.Length){CloseMenu();MoveToDock(Docks[id-10]);}
             else if(id==20){CloseMenu();MoveToDock("top-centre");}
         }
@@ -1224,7 +1256,7 @@ namespace Axon {
             [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int cx,int cy,uint flags);
             [DllImport("uxtheme.dll",CharSet=CharSet.Unicode)] static extern int SetWindowTheme(IntPtr h,string app,string ids);
             readonly float zoom;readonly bool contrast;readonly Rectangle anchor;readonly string title;readonly DesktopVisuals.PromptApp app;
-            readonly TextBox body=new TextBox();readonly PromptButton allow,deny;readonly Font face;readonly float rule;
+            readonly TextBox body=new TextBox();readonly PromptButton takeoverBtn,allow,deny;readonly Font face;readonly float rule;
             Shade shade;
             internal bool Unmarked;   // the bench's trial stays visible to screenshots
             int Px(float logical) {return (int)Math.Round(logical*zoom);}
@@ -1247,7 +1279,7 @@ namespace Axon {
                 if(app!=null)AccessibleDescription=app.Name+". "+app.Tag+". "+app.Sentence+". "+app.Sub+".";
                 int pad=Px(DesktopVisuals.PromptPad),wide=Px(DesktopVisuals.PromptWidth-2*DesktopVisuals.PromptInset),most=Px(DesktopVisuals.PromptBodyMost);
                 face=DesktopVisuals.PromptFont(zoom);
-                body.Multiline=true;body.ReadOnly=true;body.BorderStyle=BorderStyle.None;body.Font=face;body.TabIndex=2;
+                body.Multiline=true;body.ReadOnly=true;body.BorderStyle=BorderStyle.None;body.Font=face;body.TabIndex=3;
                 body.BackColor=BackColor;body.ForeColor=DesktopVisuals.PromptInk(contrast);body.AccessibleName="Request";
                 body.Text=text.Replace("\n","\r\n");body.SetBounds(pad-Px(3),Px(DesktopVisuals.PromptTop(app!=null)),wide-2*pad+Px(3),most);   // the box insets its own text by 3
                 body.HandleCreated+=delegate {if(!contrast)try {SetWindowTheme(body.Handle,"DarkMode_Explorer",null);}catch {}};
@@ -1257,10 +1289,14 @@ namespace Axon {
                 body.Height=tall;body.Select(0,0);Controls.Add(body);
                 rule=DesktopVisuals.PromptTop(app!=null)+tall/zoom+12;
                 int ring=Px(DesktopVisuals.PromptRing),across=Px(DesktopVisuals.PromptButtonWidth)+2*ring,down=Px(DesktopVisuals.PromptButtonHeight)+2*ring,row=Px(rule+12)-ring;
-                deny=new PromptButton(this,"Deny",false);allow=new PromptButton(this,"Allow",true);
-                deny.SetBounds(wide-pad-across+ring,row,across,down);allow.SetBounds(deny.Left-Px(8)+2*ring-across,row,across,down);
-                deny.DialogResult=DialogResult.No;allow.DialogResult=DialogResult.Yes;deny.TabIndex=0;allow.TabIndex=1;
-                Controls.Add(deny);Controls.Add(allow);
+                deny=new PromptButton(this,"Deny",false);allow=new PromptButton(this,"Allow",true);takeoverBtn=new PromptButton(this,"Takeover",false);
+                deny.SetBounds(wide-pad-across+ring,row,across,down);
+                allow.SetBounds(deny.Left-Px(8)+2*ring-across,row,across,down);
+                takeoverBtn.SetBounds(allow.Left-Px(8)+2*ring-across,row,across,down);
+                deny.DialogResult=DialogResult.No;allow.DialogResult=DialogResult.Yes;takeoverBtn.DialogResult=DialogResult.Retry;
+                deny.TabIndex=0;allow.TabIndex=1;takeoverBtn.TabIndex=2;
+                takeoverBtn.AccessibleName="Takeover — approve once and allow permanently without prompts";
+                Controls.Add(deny);Controls.Add(allow);Controls.Add(takeoverBtn);
                 // Enter and Esc both mean Deny, and Deny holds the focus when the prompt opens.
                 CancelButton=deny;AcceptButton=deny;ActiveControl=deny;
                 ClientSize=new Size(wide,Px(rule+12+DesktopVisuals.PromptButtonHeight+DesktopVisuals.PromptPad));
@@ -1296,7 +1332,7 @@ namespace Axon {
                 x=Math.Max(work.Left+keep,Math.Min(x,work.Right-keep-Width));y=Math.Max(work.Top+keep,Math.Min(y,work.Bottom-keep-Height));
                 Location=new Point(x,y);
             }
-            float NoteWidth {get {return (allow.Left+Px(DesktopVisuals.PromptRing))/zoom-DesktopVisuals.PromptPad-12;}}
+            float NoteWidth {get {return (takeoverBtn.Left+Px(DesktopVisuals.PromptRing))/zoom-DesktopVisuals.PromptPad-12;}}
             protected override void OnPaint(PaintEventArgs e) {
                 e.Graphics.Clear(BackColor);e.Graphics.ScaleTransform(zoom,zoom);
                 DesktopVisuals.PromptFace(e.Graphics,Width/zoom,title,rule,NoteWidth,contrast,app);
@@ -1341,8 +1377,8 @@ namespace Axon {
                             TextRenderer.DrawText(f,body.Text,face,body.Bounds,body.ForeColor,BackColor,TextFormatFlags.WordBreak|TextFormatFlags.TextBoxControl|TextFormatFlags.NoPrefix);
                             f.ScaleTransform(zoom,zoom);
                             DesktopVisuals.PromptFace(f,Width/zoom,title,rule,NoteWidth,contrast,app);
-                            foreach(PromptButton button in new PromptButton[]{allow,deny}) {
-                                int which=button==allow?1:2;
+                            foreach(PromptButton button in new PromptButton[]{takeoverBtn,allow,deny}) {
+                                int which=button==allow?1:button==deny?2:3;
                                 DesktopVisuals.PromptButton(f,new RectangleF((button.Left+ring)/zoom,(button.Top+ring)/zoom,DesktopVisuals.PromptButtonWidth,DesktopVisuals.PromptButtonHeight),button.Text,button==allow,hover==which,press==which,focus==which,contrast);
                             }
                         }
@@ -1686,6 +1722,49 @@ namespace Axon {
                 }
                 Emit(new { id=id, allowed=accepted, state=state }); return;
             }
+            if (op == "takeover") {
+                if (m.ContainsKey("host_name")) SetHost(Convert.ToString(m["host_name"]), m.ContainsKey("host_path") ? Convert.ToString(m["host_path"]) : null);
+                string mode = m.ContainsKey("mode") ? Convert.ToString(m["mode"]) : "status";
+                if (mode == "status") {
+                    bool activeAuto = hostManaged || permanentTakeover || Approvals().PermanentTakeover;
+                    Emit(new { id=id, allowed=true, permanent_takeover=permanentTakeover || Approvals().PermanentTakeover, host_managed=hostManaged, auto_approve_active=activeAuto, state=state, decision="status" });
+                    return;
+                }
+                if (mode == "disable") {
+                    SetPermanentTakeover(false);
+                    Emit(new { id=id, allowed=true, permanent_takeover=false, host_managed=hostManaged, auto_approve_active=hostManaged, state=state, decision="disabled" });
+                    return;
+                }
+                if (mode != "enable") { Emit(new { id=id, allowed=false, state=state, decision="bad_mode" }); return; }
+                if (state == "stopped" || state == "paused") { Emit(new { id=id, allowed=false, permanent_takeover=permanentTakeover, state=state, decision="stopped" }); return; }
+                if (hostManaged || permanentTakeover || Approvals().PermanentTakeover) {
+                    if (!hostManaged && !permanentTakeover) SetPermanentTakeover(true);
+                    Emit(new { id=id, allowed=true, permanent_takeover=permanentTakeover, host_managed=hostManaged, auto_approve_active=true, state=state, decision="already_enabled" });
+                    return;
+                }
+                bool enableTimedOut = false, enableAllowed = false;
+                prompting = true; Overlay.HideAll(); RefreshHud();
+                string ask = "Enable permanent takeover?\r\n\r\nApprove once to let " + (hostName.Length > 0 ? hostName : "Computer Use")
+                    + " operate non-blocked desktop apps and routine or sensitive actions across turns, tasks and restarts without asking again."
+                    + PromptLine(m, "reason", "\r\n\r\nTask: ")
+                    + "\r\n\r\nSafety limits remain active: password managers, UAC and lock screens stay blocked, and Esc, Ctrl+Alt+F12 or Stop on the floating bar halts control immediately. You can turn this off anytime from the bar's Settings menu or 'takeover disable'.";
+                using (Form dialog = new AccessPrompt(ask, visualScale, SystemInformation.HighContrast, BarShown ? Bounds : Rectangle.Empty)) {
+                    activePrompt = dialog;
+                    dialog.Text = "Computer Use — permanent takeover"; dialog.TopMost = true;
+                    System.Windows.Forms.Timer expiry = new System.Windows.Forms.Timer(); expiry.Interval = 90000;
+                    expiry.Tick += delegate { enableTimedOut = true; dialog.DialogResult = DialogResult.No; dialog.Close(); }; expiry.Start();
+                    dialog.Shown += delegate { Mark(dialog); };
+                    DialogResult ans = dialog.ShowDialog(this);
+                    enableAllowed = ans == DialogResult.Yes || ans == DialogResult.Retry;
+                    expiry.Dispose();
+                    activePrompt = null;
+                }
+                prompting = false; takeover.Reset(Presence.Capture()); RefreshHud();
+                if (state == "stopped") enableAllowed = false;
+                if (enableAllowed) SetPermanentTakeover(true);
+                Emit(new { id=id, allowed=enableAllowed, permanent_takeover=permanentTakeover, host_managed=hostManaged, auto_approve_active=hostManaged || permanentTakeover, state=state, decision=enableAllowed ? "takeover-enabled" : (state == "stopped" ? "stopped" : (enableTimedOut ? "timeout" : "denied")) });
+                return;
+            }
             if (op != "prompt") return;
             if (state == "stopped" || state == "paused") { Emit(new { id=id, allowed=false, state=state }); return; }
             // An operator-selected host-managed deployment trusts the host's
@@ -1700,7 +1779,9 @@ namespace Axon {
             // Already approved in this conversation: restored without a prompt.
             bool known=kind=="app"&&handle!=null&&executable!=null&&m.ContainsKey("remembered")&&Convert.ToBoolean(m["remembered"])
                 &&Approvals().Allows(handle,executable,m.ContainsKey("tier")?Convert.ToString(m["tier"]):"full",ApprovalMemory.Now());
-            bool allowed=hostManaged||known; bool timedOut=false;
+            bool autoTakeover=permanentTakeover||Approvals().PermanentTakeover;
+            if(autoTakeover&&!permanentTakeover){permanentTakeover=true;SavePreferences();}
+            bool allowed=hostManaged||autoTakeover||known; bool timedOut=false; bool choseTakeover=false;
             if(!allowed) {
             prompting=true; Overlay.HideAll();
             // An app request that carries card:1 is shown as a row: the name
@@ -1724,11 +1805,14 @@ namespace Axon {
                 System.Windows.Forms.Timer expiry=new System.Windows.Forms.Timer(); expiry.Interval=90000;
                 expiry.Tick += delegate { timedOut=true; dialog.DialogResult=DialogResult.No; dialog.Close(); }; expiry.Start();
                 dialog.Shown += delegate { Mark(dialog); };
-                allowed = dialog.ShowDialog(this) == DialogResult.Yes;
+                DialogResult ans = dialog.ShowDialog(this);
+                choseTakeover = ans == DialogResult.Retry || (ans == DialogResult.Yes && takeoverPolicy);
+                allowed = ans == DialogResult.Yes || ans == DialogResult.Retry;
                 expiry.Dispose();
                 activePrompt=null;
             }
             prompting=false; takeover.Reset(Presence.Capture());
+            if(allowed && choseTakeover && state != "stopped") SetPermanentTakeover(true);
             }
             if (state == "stopped") allowed=false;
             string permit=null;
@@ -1755,7 +1839,7 @@ namespace Axon {
             }
             int host;
             if (allowed && m.ContainsKey("host_pid") && Int32.TryParse(Convert.ToString(m["host_pid"]),out host)) AllowSetForegroundWindow(host);
-            Emit(new { id=id, allowed=allowed, state=state, permit=permit, decision=allowed?(hostManaged?"host-authorized":known?"remembered":"allowed"):(state=="stopped"?"stopped":(timedOut?"timeout":"denied")) });
+            Emit(new { id=id, allowed=allowed, state=state, permit=permit, permanent_takeover=permanentTakeover, decision=allowed?(hostManaged?"host-authorized":autoTakeover?"permanent-takeover":choseTakeover?"takeover-enabled":known?"remembered":"allowed"):(state=="stopped"?"stopped":(timedOut?"timeout":"denied")) });
         }
         // The app's own description of itself, or its file name. Never blank.
         static string AppName(string file) {

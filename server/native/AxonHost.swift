@@ -885,21 +885,25 @@ func opClick(_ a: [String: Any]) throws -> [String: Any] {
     if waited > 0 { res["waited_for_user_ms"] = waited }
     try checkStop()
     try macBringToFront(a)
+    let saved = CGEvent(source: nil)?.location
     res["motion"] = try macMoveCursor(point, a)
     try macCheckTargetPoint(point, a)
 
-    let saved = CGEvent(source: nil)?.location
     let src = CGEventSource(stateID: .hidSystemState)
     let (downType, upType, _, cgButton) = mouseTypes(button)
 
+    CGAssociateMouseAndMouseCursorPosition(0)
+    defer { CGAssociateMouseAndMouseCursorPosition(1) }
+    CGWarpMouseCursorPosition(point)
     try post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left))
-    Thread.sleep(forTimeInterval: 0.02)
     for n in 1...clicks {
+        CGWarpMouseCursorPosition(point)
         if let d = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: point, mouseButton: cgButton) {
             d.setIntegerValueField(.mouseEventClickState, value: Int64(n))
             try post(d)
         }
         Thread.sleep(forTimeInterval: 0.012)
+        CGWarpMouseCursorPosition(point)
         if let u = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: point, mouseButton: cgButton) {
             u.setIntegerValueField(.mouseEventClickState, value: Int64(n))
             try post(u)
@@ -991,8 +995,10 @@ func opDrag(_ a: [String: Any]) throws -> [String: Any] {
     let (downType, upType, dragType, cgButton) = mouseTypes(button)
     let start = CGPoint(x: Double(from[0]), y: Double(from[1]))
     res["approach_motion"] = try macMoveCursor(start, a)
+    CGAssociateMouseAndMouseCursorPosition(0)
+    defer { CGAssociateMouseAndMouseCursorPosition(1) }
+    CGWarpMouseCursorPosition(start)
     try post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: start, mouseButton: .left))
-    Thread.sleep(forTimeInterval: 0.03)
     try post(CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: start, mouseButton: cgButton))
     Thread.sleep(forTimeInterval: Double(holdMs) / 1000.0)
     for s in 1..<path.count {
@@ -1000,14 +1006,16 @@ func opDrag(_ a: [String: Any]) throws -> [String: Any] {
         for i in 1...n {
             let p = CGPoint(x: Double(p0[0] + (p1[0] - p0[0]) * i / n),
                             y: Double(p0[1] + (p1[1] - p0[1]) * i / n))
+            CGWarpMouseCursorPosition(p)
             try post(CGEvent(mouseEventSource: src, mouseType: dragType, mouseCursorPosition: p, mouseButton: cgButton))
             Thread.sleep(forTimeInterval: path.count == 2 ? 0.012 : 0.004)
         }
     }
     Thread.sleep(forTimeInterval: Double(holdMs) / 1000.0)
     let end = CGPoint(x: Double(to[0]), y: Double(to[1]))
+    CGWarpMouseCursorPosition(end)
     try post(CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: end, mouseButton: cgButton))
-    Thread.sleep(forTimeInterval: 0.03)
+    Thread.sleep(forTimeInterval: 0.015)
     let m = modeOf(a)
     if m != "take" && m != "exclusive", let back = saved {
         try post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: back, mouseButton: .left))

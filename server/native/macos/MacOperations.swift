@@ -115,6 +115,7 @@ func macWindowIdentity(_ args: [String: Any]) throws -> [String: Any] {
         "owner": 0,
         "class": axString(window, kAXRoleAttribute as String) ?? "AXWindow",
         "visible": !state.minimized && !state.hidden && !state.otherDesktop,
+        "listed": true,
         "overlay": false,
         "minimized": state.minimized,
         "hidden": state.hidden,
@@ -1111,12 +1112,17 @@ func macContractTest() throws {
     emit(["ok": true, "control_contract": 1, "checks": ["shared state codec", "own HUD chrome excluded from occlusion", "an app's own alert above layer 0 is a valid target", "typed characters carry text without modifiers", "saved approvals expire and are capped", "malformed state refusal", "canonical approval fingerprint", "sensitive action classification", "kernel process birth identity", "native idle/paused/stopped/expired/session/monitor/Stop refusals", "empty cleanup and malformed input-journal refusal", "official Phosphor resource rendering", "bar words, states and geometry; menu layout, page timing; drag band and spring", "capture visibility and dismissal lifecycle", "access tier enforcement for target and frontmost app", "conversation-scoped remembered approvals", "confirmed-only Stop clearing", "approval completion fenced by Stop and legacy pause", "shared motion curves", "access prompt layout and placement", "access card stays visible when the helper is inactive", "window glow falloff, mask, matching and levels", "glow lit inside on full-screen edges, entrance widens, panel never moved under the menu bar", "bar docks, drag landing and avoidance", "shared Cmd/Ctrl key rule through ICU", "pixel drags and unreachable click targets stay unnamed", "polyline stroke hops match Windows", "app rows: tiers, words, heading and scrolling details"], "hud_icon_assets": iconAssets, "hud_material": "ink_surface", "desktop_input_sent": false])
 }
 
+var macLastPointerUptime: TimeInterval = 0
+
 func macMoveCursor(_ point: CGPoint, _ args: [String: Any]) throws -> [String: Any] {
     try macCheckTargetPoint(point, args)
     let from = CGEvent(source: nil)?.location ?? point
     let distance = hypot(point.x - from.x, point.y - from.y)
-    let duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || distance < 3 ? 0 : max(120, min(600, 100 + 10 * sqrt(distance)))
-    let start = ProcessInfo.processInfo.systemUptime; var frames = 0
+    let nowUptime = ProcessInfo.processInfo.systemUptime
+    let capMs: Double = (macLastPointerUptime > 0 && nowUptime - macLastPointerUptime < 4.0) ? 24 : 72
+    let rawDuration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || distance < 3 ? 0 : max(120, min(600, 100 + 10 * sqrt(distance)))
+    let duration = min(rawDuration, capMs)
+    let start = nowUptime; var frames = 0
     while duration > 0 && (ProcessInfo.processInfo.systemUptime - start) * 1000 < duration {
         try MacFence.check()
         let t = min(1, (ProcessInfo.processInfo.systemUptime - start) * 1000 / duration)
@@ -1129,7 +1135,9 @@ func macMoveCursor(_ point: CGPoint, _ args: [String: Any]) throws -> [String: A
         frames += 1; Thread.sleep(forTimeInterval: 0.016)
     }
     try macCheckTargetPoint(point, args)
+    CGWarpMouseCursorPosition(point)
     try post(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left))
+    macLastPointerUptime = ProcessInfo.processInfo.systemUptime
     return ["frames": frames + 1, "duration_ms": Int(duration), "animated": duration > 0]
 }
 
@@ -1151,7 +1159,10 @@ func macScroll(_ args: [String:Any]) throws -> [String:Any] {
     _ = try macMoveCursor(point,args)
     try macCheckTargetPoint(point,args)
     let amount=Int32(int(args["amount"],-3)), horizontal=bool(args["horizontal"],false)
-    try post(CGEvent(scrollWheelEvent2Source:nil,units:.line,wheelCount:2,wheel1:horizontal ? 0 : amount,wheel2:horizontal ? amount : 0,wheel3:0))
+    CGWarpMouseCursorPosition(point)
+    let scrollEvent = CGEvent(scrollWheelEvent2Source:nil,units:.line,wheelCount:2,wheel1:horizontal ? 0 : amount,wheel2:horizontal ? amount : 0,wheel3:0)
+    scrollEvent?.location = point
+    try post(scrollEvent)
     return ["method":"wheel","delta":amount]
 }
 

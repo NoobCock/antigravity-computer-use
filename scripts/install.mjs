@@ -35,7 +35,7 @@ function canonicalDestination(directory){
 // Inert installer unit fixtures inject this filesystem boundary, like the
 // runtime's mock driver. No CLI/environment/model argument can disable it.
 export function install({bundle=here,target,home=os.homedir(),workspace=null,legacyProfiles=false,alsoClaudeCode,alsoCodex,skillRoots=[],integration='direct',permissionMode,sidecar,stagedUpdate=false,updateMode,updateChannel,updatePin,reporting,journalCreated,prepareStorage=(folder,helper,purpose='install')=>storageOperation(purpose,folder,{helper})}={}){
- if(!['direct','mcp'].includes(integration)||permissionMode!=null&&!['standalone','host-managed'].includes(permissionMode))throw new Error('Invalid integration/permission mode');
+ if(!['direct','mcp'].includes(integration)||permissionMode!=null&&!['standalone','host-managed','takeover'].includes(permissionMode))throw new Error('Invalid integration/permission mode');
  bundle=path.resolve(bundle);
  const stamp=new Date().toISOString().replace(/[:.]/g,'-')+'-'+randomUUID().slice(0,8);
  const metadataFile=path.join(bundle,'bundle-manifest.json');
@@ -119,7 +119,7 @@ export function install({bundle=here,target,home=os.homedir(),workspace=null,leg
  const sidecarSelected=sidecar;
  sidecar??=integration==='direct'&&!workspace&&previous?.sidecar===true;
  if(sidecar&&(workspace||integration!=='direct'))throw Error('The local sidecar belongs to the global direct install; project-local installs reuse it.');
- permissionMode??=previous?.integration===integration&&['standalone','host-managed'].includes(previous.permission_mode)?previous.permission_mode:(integration==='mcp'||sidecar)?'host-managed':'standalone';
+ permissionMode??=previous?.integration===integration&&['standalone','host-managed','takeover'].includes(previous.permission_mode)?previous.permission_mode:(integration==='mcp'||sidecar)?'host-managed':'standalone';
  const liveFile=path.join(target,'data','desktop-session.json');
  for(const root of new Set([target,...previousRoots])){const sessionFile=path.join(root,'data','desktop-session.json');if(fs.existsSync(sessionFile)){
   const live=JSON.parse(fs.readFileSync(sessionFile,'utf8'));
@@ -179,7 +179,7 @@ export function install({bundle=here,target,home=os.homedir(),workspace=null,leg
    for(const entry of [priorStop,priorStop+'.unconfirmed'])try{fs.lstatSync(entry);hasStop=true;}catch(error){if(error.code!=='ENOENT')throw error;}
    if(hasStop){ensureData();preserveStopLatch(priorStop,path.join(data,'emergency.stop'));}
    const preferences=path.join(previousData,'control-preferences.json'),destination=path.join(data,'control-preferences.json');
-   if(!fs.existsSync(destination)&&fs.existsSync(preferences)){const saved=JSON.parse(fs.readFileSync(preferences,'utf8'));if(['manual','smart'].includes(saved.takeover_mode)){ensureData();fs.writeFileSync(destination,JSON.stringify({takeover_mode:saved.takeover_mode},null,2));}}
+   if(!fs.existsSync(destination)&&fs.existsSync(preferences)){const saved=JSON.parse(fs.readFileSync(preferences,'utf8'));if(['manual','smart'].includes(saved.takeover_mode)||typeof saved.permanent_takeover==='boolean'){ensureData();fs.writeFileSync(destination,JSON.stringify({takeover_mode:['manual','smart'].includes(saved.takeover_mode)?saved.takeover_mode:'manual',...(saved.permanent_takeover===true?{permanent_takeover:true}:{})},null,2));}}
   }
   if(open)throw Error(`task_open_finish_before_install: a task is still open; no installation files were changed. ${serviceStopHint(target)}`);
  };

@@ -131,7 +131,7 @@ export async function serveDesktop({directory=dataDir(),runtime,idlePolicy='shut
         if(closing&&!['computer_status','computer_stop','computer_shutdown'].includes(name))throw Error('Desktop service is shutting down; no more actions are accepted.');
         if(humanEnding&&!['computer_status','computer_stop'].includes(name))throw Object.assign(Error('Local End is confirming cleanup. Wait for its result.'),{code:'cleanup_in_progress'});
         const versionMismatch=request.expected_build_id!==BUILD_ID;
-        const policyMismatch=['standalone','host-managed'].includes(runtime.permissionMode)&&request.expected_permission_mode!==runtime.permissionMode;
+        const policyMismatch=['standalone','host-managed','takeover'].includes(runtime.permissionMode)&&request.expected_permission_mode!==runtime.permissionMode;
         let foreignShutdown=false;
         if(name==='computer_shutdown'&&(versionMismatch||policyMismatch)){
           let state;try{state=runtime.status();}catch{}
@@ -189,8 +189,8 @@ export async function serveDesktop({directory=dataDir(),runtime,idlePolicy='shut
         }
         if(!control){busy=true;executing=true;}
         try{
-          if(coordinator&&!['computer_status','computer_apps','computer_stop','computer_controls','computer_end'].includes(name))await coordinator.ensure();
-          if(!['computer_status','computer_apps','computer_controls','computer_stop'].includes(name))runtime.markActivity?.();
+          if(coordinator&&!['computer_status','computer_apps','computer_stop','computer_controls','computer_end','computer_takeover'].includes(name))await coordinator.ensure();
+          if(!['computer_status','computer_apps','computer_controls','computer_stop','computer_takeover'].includes(name))runtime.markActivity?.();
           if(name==='computer_ready')await runtime.redeemCaller?.(request.caller_nonce);
           const raw=await call(runtime,name,request.args||{});
           if(coordinator&&name==='computer_end'&&raw.ended===true)await coordinator.release();

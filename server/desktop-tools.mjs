@@ -7,6 +7,7 @@ const settle={...num,minimum:0,maximum:2000};
 const selectorText={type:'string',minLength:1,maxLength:1000};
 const target={hwnd:num,observation_id:str,index:num,name:selectorText,role:selectorText,automation_id:selectorText,x:num,y:num,risk:{type:'string',enum:['routine','sensitive'],default:'sensitive'},reason:str,observe:{type:'object',properties:{with_image:bool,query:str,max_nodes:nodeCount,settle_ms:settle},additionalProperties:false}};
 const tool=(name,description,properties={},required=[])=>({name,description,inputSchema:{type:'object',properties,required,additionalProperties:false}});
+export const MAX_CHAIN_STEPS=24;
 export const TOOLS=[
  tool('computer_apps','List desktop apps and opaque window handles. Set include_hidden to discover minimized windows and apps on other virtual desktops; do not confuse them with closed apps.',{include_hidden:bool}),
  tool('computer_grant','Select application instance for this task under the host permission policy. Native identity checks apply; model approval flags are rejected.',{hwnd:num,reason:str},['hwnd','reason']),
@@ -29,12 +30,15 @@ export const TOOLS=[
  tool('computer_open','Open document/folder with its handler; separate confirmation.',{...target,path:str},['hwnd','observation_id','path','reason']),
  tool('computer_file_dialog','Fill and confirm an ALREADY OPEN native file picker. Use owner hwnd, fresh frame and exact path. entry_method clipboard explicitly uses temporary clipboard-preserving paste for atomic filename entry; keyboard is the compatibility default. Never confirms a mismatched filename.',{...target,path:str,action:{type:'string',enum:['open','save']},entry_method:{type:'string',enum:['keyboard','clipboard']}},['hwnd','observation_id','path','reason']),
  tool('computer_run','Run 1-8 predictable actions or observed waits sequentially. images:"all" returns a screenshot after every step, not only the last. Combined polling budgets are at most30seconds; slow observations can extend actual elapsed time. Stop on first failure or unmet wait; do not replay completed steps.',{hwnd:num,observation_id:str,steps:{type:'array',minItems:1,maxItems:contract.batch_steps,items:{type:'object'}},images:{type:'string',enum:['last','all']},reason:str},['hwnd','observation_id','steps','reason']),
+ tool('computer_chain','Execute 1-24 continuous UI steps (cascading menu clicks, submenus, dropdown selections, shortcuts, form fills, sleeps) in one fast uninterrupted sequence before returning a single final observation for reasoning. Intermediate steps skip screenshot encoding while preserving coordinate geometry and popup-menu trees.',{hwnd:num,observation_id:str,steps:{type:'array',minItems:1,maxItems:MAX_CHAIN_STEPS,items:{type:'object'}},images:{type:'string',enum:['last','all']},settle_ms:settle,reason:str},['hwnd','observation_id','steps','reason']),
+ tool('computer_sleep','Pause briefly (10-5000 ms) for a menu animation, submenu cascade, or transition without polling text, then return a fresh observation.',{hwnd:num,observation_id:str,ms:{...num,minimum:10,maximum:5000},with_image:bool,reason:str},['hwnd','ms','reason']),
  tool('computer_wait','Wait for expected UI text without repeating input: until waits for text to appear; until_gone waits for text you observed (such as a Cancel or progress label) to disappear, and the text must be visible when the wait starts. Supply exactly one. Optional abort_on strings stop early on a known failure; failures win if success and failure appear together. Do not combine abort_on with query: filtering may hide failures. Returns a fresh observation; with_image controls screenshot capture.',{hwnd:num,until:selectorText,until_gone:selectorText,abort_on:{type:'array',minItems:1,maxItems:8,items:selectorText},timeout_ms:{...num,minimum:100,maximum:30000},query:str,with_image:bool,reason:str},['hwnd','reason']),
  tool('computer_burst','Capture 2-10 screenshots of an approved window at a fixed interval (50-1000 ms), for checking a short animation or transition. Pictures only: no accessibility tree, no input, no observation_id.',{hwnd:num,frames:{...num,minimum:2,maximum:10},interval_ms:{...num,minimum:50,maximum:1000},max_width:{...num,minimum:100,maximum:1400},reason:str},['hwnd','reason']),
  tool('computer_wait_change','Wait for the accessible text tree to differ from a fresh observation. Returns a fresh text-only observation. A change is not proof of success, and pixel-only changes may be invisible.',{hwnd:num,observation_id:str,timeout_ms:{...num,minimum:100,maximum:30000},reason:str},['hwnd','observation_id','reason']),
  tool('computer_feedback','Record an agent-observed concern as bounded, unverified local metadata. Automatic GitHub submission requires the installation reporting preference and authentication. No free text, screenshots, paths or task content are accepted.',{category:{type:'string',enum:['cursor_visual','focus','observation','workflow','performance','missing_capability','unexpected_pause','other']},operation:{type:'string',enum:['observe','click','type','scroll','drag','keyboard','launch','wait','update','other']},evidence:{type:'string',enum:['suspected','observed','reproduced']}},['category','operation','evidence']),
  tool('computer_end','Finish normally; no Antigravity restart needed.'),
  tool('computer_controls','Explicitly show local controls so the human has Stop. Showing controls never grants an app or sends input.'),
+ tool('computer_takeover','Check, enable (with one local human confirmation) or disable permanent takeover ("approve once, permanent takeover"). When enabled, non-blocked apps and routine/sensitive actions run without repeated prompts across turns, tasks and restarts while Esc/Stop and OS credential blocks stay active.',{mode:{type:'string',enum:['status','enable','disable']},reason:str}),
  tool('computer_ready','Start a task: check readiness and reveal local controls once. Pass the session_handle from your previous ready in this conversation so approved apps are not asked again; omit it in a new conversation. Follow next_action.',{session_handle:{type:'string',maxLength:64}}),
  tool('computer_stop','Stop: halt input at once, release inputs, end the task and revoke app approvals. Report and wait for the human; never retry immediately.'),
  tool('computer_status','Read status without permission prompts or screenshots.')
@@ -84,11 +88,13 @@ export async function call(r,name,a){
  validate(name,a);
  if(name==='computer_status')return r.status();
  if(name==='computer_controls')return r.showControls();
+ if(name==='computer_takeover')return r.takeover(a);
  if(name==='computer_ready')return r.ready(a);
  if(name==='computer_apps')return {windows:(await r.driver.call('list_apps',{include_hidden:a.include_hidden===true})).result.windows.filter(w=>![r.guardian.pid,r.driver.info?.pid,process.pid,process.ppid].includes(w.pid))};
  if(name==='computer_grant')return {approved:await r.grant(a.hwnd,a.reason)};
  if(name==='computer_request_access')return r.requestAccess(a);
  if(name==='computer_snapshot')return r.observe(a);
+ if(name==='computer_sleep')return r.sleep(a);
  if(name==='computer_wait')return r.wait(a);
  if(name==='computer_wait_change')return r.waitChange(a);
  if(name==='computer_burst')return r.burst(a);
@@ -96,43 +102,47 @@ export async function call(r,name,a){
  if(name==='computer_end')return r.finish();
  if(name==='computer_stop')return r.stop();
  if(name==='computer_launch')return r.launch(a);
- if(name==='computer_run'){
+ if(name==='computer_run'||name==='computer_chain'){
+  const isChain=name==='computer_chain';
   // Validate the whole plan before sending the first input. A typo in step8
   // must not execute steps1-7 and then throw away their delivery evidence.
   // A step that fails validation reports which step and why, with a code the
   // agent can act on, instead of a bare refusal.
   const invalid=(e,i,kind)=>Object.assign(e,{code:e.code||'invalid_steps',message:(i!=null?`Step ${i+1}${kind?' ('+kind+')':''}: `:'')+e.message.replace(/\s*No input was sent\.?$/i,'').replace(/([^.!?])$/,'$1.')+' No input was sent.'});
   let plan;try{plan=a.steps.map(({kind,...rest},i)=>{try{
-   const n='computer_'+kind;if(!OPS[n]&&!['computer_wait','computer_wait_change'].includes(n))throw new Error('Unsupported batch step '+kind);
+   const n='computer_'+kind;if(!OPS[n]&&!['computer_wait','computer_wait_change','computer_sleep'].includes(n))throw new Error('Unsupported batch step '+kind);
    const properties=TOOLS.find(t=>t.name===n).inputSchema.properties;
    if(!Object.hasOwn(properties,'hwnd'))throw new Error('Batch steps must target their owner window; use explicit paste for text instead of a window-free clipboard step.');
    if(Object.hasOwn(rest,'hwnd')||Object.hasOwn(rest,'observation_id'))throw new Error('Batch steps cannot replace the owner window or frame.');
-   const args={hwnd:a.hwnd,reason:a.reason,...rest};
+   const defaultRisk=isChain&&properties.risk&&!Object.hasOwn(rest,'risk')?{risk:'routine'}:{};
+   const args={hwnd:a.hwnd,reason:a.reason,...defaultRisk,...rest};
    const framed=Object.hasOwn(properties,'observation_id');if(framed)args.observation_id=a.observation_id;
-   // A pixel step (move, drag or x/y) needs a screenshot of the frame it acts
-   // on, so the step before it captures one automatically.
+   const isLast=i===a.steps.length-1;
+   // In computer_run, a pixel step forces an intermediate screenshot on the preceding step.
+   // In computer_chain, Runtime carries initial screenshot geometry across unmoved text-only steps for speed.
    const following=a.steps[i+1],nextPixel=!!following&&(['move','drag'].includes(following.kind)||Object.hasOwn(following,'x')||Object.hasOwn(following,'y'));
-   // The CLI always sends an explicit with_image, so a following pixel step
-   // must override it; an extra capture is always safe.
-   if(properties.observe)args.observe={with_image:i===a.steps.length-1,...rest.observe,...(nextPixel||a.images==='all'?{with_image:true}:{})};
-   // Between two strokes of one chain, the hand-off frame is never shown to the
-   // model; it only carries fresh geometry and the occlusion-checked capture for
-   // the next pixel step. The post-drag paint settle buys nothing there, so skip
-   // it. Every other step, the last step and an explicit settle_ms keep it.
+   if(properties.observe){
+    const fastSettle=isChain&&!isLast&&!Object.hasOwn(rest.observe||{},'settle_ms')?{settle_ms:['move','drag'].includes(kind)?0:(a.settle_ms??35)}:{};
+    args.observe={with_image:isLast,...fastSettle,...rest.observe,...((!isChain&&nextPixel)||a.images==='all'?{with_image:true}:{})};
+   }else if(n==='computer_sleep'&&!Object.hasOwn(args,'with_image')){
+    args.with_image=a.images==='all'||isLast;
+   }
    const pureFollowing=nextPixel&&!['index','name','role','automation_id'].some(k=>Object.hasOwn(following,k));
    if(kind==='drag'&&pureFollowing&&properties.observe&&!Object.hasOwn(rest.observe||{},'settle_ms'))args.observe.settle_ms=0;
    validate(n,args);return {kind,n,args,framed};
   }catch(e){throw invalid(e,i,kind);}});
-  const waitBudget=plan.filter(step=>['computer_wait','computer_wait_change'].includes(step.n)).reduce((sum,step)=>sum+(step.args.timeout_ms??15000),0);
+  const waitBudget=plan.filter(step=>['computer_wait','computer_wait_change','computer_sleep'].includes(step.n)).reduce((sum,step)=>sum+(step.n==='computer_sleep'?(step.args.ms??100):(step.args.timeout_ms??15000)),0);
   if(waitBudget>contract.batch_wait_ms)throw new Error('Combined batch waits must not exceed30seconds.');
   for(let i=0;i<plan.length;i++)if(['computer_wait','computer_wait_change'].includes(plan[i].n)){
    const next=plan[i+1];
    const needsImage=!!next&&(['computer_move','computer_drag'].includes(next.n)||Object.hasOwn(next.args,'x')||Object.hasOwn(next.args,'y'));
-   if(needsImage)throw invalid(new Error('A pixel action cannot use an unseen batch observation. End the batch, inspect a fresh screenshot, then act.'),i+1,plan[i+1].kind);
+   if(needsImage&&(!isChain||plan[i].n==='computer_wait_change'))throw invalid(new Error('A pixel action cannot use an unseen batch observation. End the batch, inspect a fresh screenshot, then act.'),i+1,plan[i+1].kind);
    if(plan[i].n==='computer_wait'&&!Object.hasOwn(plan[i].args,'with_image'))plan[i].args.with_image=a.images==='all'||!next;
   }
   }catch(e){throw e.code?e:invalid(e);}
   const completed=[];let last=null;let observation=a.observation_id;
+  if(isChain)r.chainingDepth=(r.chainingDepth||0)+1;
+  try{
   for(let i=0;i<plan.length;i++){
    const {kind,n,args,framed}=plan[i];
    try{
@@ -146,7 +156,7 @@ export async function call(r,name,a){
     }
     // images:"all" keeps each step's screenshot so the state between steps can be shown (#53).
     const stepImage=a.images==='all'&&i<plan.length-1&&last.image&&typeof last.image==='object'?{image:last.image}:{};
-    completed.push({index:i,kind,ok:true,...stepImage,...(['computer_wait','computer_wait_change'].includes(n)&&last.wait_metrics?{wait_metrics:last.wait_metrics}:{})});
+    completed.push({index:i,kind,ok:true,...stepImage,...(n==='computer_sleep'&&last.slept_ms?{slept_ms:last.slept_ms}:{}),...(['computer_wait','computer_wait_change'].includes(n)&&last.wait_metrics?{wait_metrics:last.wait_metrics}:{})});
     if(last.verification_error)return {...last,batch:{completed,failed_index:i,skipped:plan.length-i-1,phase:'verification'}};
     if(n==='computer_wait'&&!last.matched){
      completed.pop();return {...last,ok:false,verification_error:{code:last.aborted?'wait_failure_observed':last.incomplete?'wait_observation_incomplete':'wait_condition_timeout',message:last.aborted?'A known failure was observed. Inspect the returned state; do not replay prior steps.':last.incomplete?'The accessible tree was incomplete; inspect the returned state before continuing. Do not replay prior steps.':'Expected observed text was not found. Inspect the returned state; do not replay prior steps.'},batch:{completed,failed_index:i,skipped:plan.length-i-1,phase:'wait'}};
@@ -157,7 +167,8 @@ export async function call(r,name,a){
     observation=last.metadata?.observation_id;
    }catch(e){return {ok:false,completed,failed_index:i,skipped:plan.length-i-1,...(safeWaitMetrics(e.wait_metrics)?{wait_metrics:safeWaitMetrics(e.wait_metrics)}:{}),...(e.delivery_unknown===true||e.code==='input_outcome_unknown'?{delivery_unknown:true}:{}),error:{code:e.code||'batch_step_failed',message:e.message,...(e.hint?{hint:e.hint}:{})},observe_before_continuing:true};}
   }
-  return {...last,batch:{completed,skipped:0}};
+  return {...last,batch:{completed,skipped:0,...(isChain?{mode:'chain'}:{})}};
+  }finally{if(isChain)r.chainingDepth=Math.max(0,(r.chainingDepth||1)-1);}
  }
  return r.action(OPS[name],a);
 }

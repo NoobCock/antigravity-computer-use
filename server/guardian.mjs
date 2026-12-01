@@ -37,12 +37,12 @@ export class Guardian extends EventEmitter {
     createInterface({input:proc.stdout}).on('line',line=>{
       if(this.proc!==proc||this.pipeFailed)return;
       let m;try{m=JSON.parse(line);}catch{return;}
-      if(m.ev==='ready'){clearTimeout(this.bootTimer);this.initialized=true;this.pid=m.pid;this.capabilities={clear_stop:m.clear_stop===true,session_reason:m.session_reason===true,remembered_approvals:m.remembered_approvals===true,access_tiers:m.access_tiers===true};this.ready();}
+      if(m.ev==='ready'){clearTimeout(this.bootTimer);this.initialized=true;this.pid=m.pid;this.capabilities={clear_stop:m.clear_stop===true,session_reason:m.session_reason===true,remembered_approvals:m.remembered_approvals===true,access_tiers:m.access_tiers===true,permanent_takeover:m.permanent_takeover===true};this.ready();}
       if(m.ev==='error'){clearTimeout(this.bootTimer);this.bootReject(failure(['desktop_context_unavailable','input_lease_held','input_lease_unavailable'].includes(m.code)?m.code:'guardian_start_failed',m.message));proc.kill();}
       if(m.ev==='state'){this.state=m.state;this.customCursor=m.custom_cursor;this.emit('state',m.state,m.reason);}
       if(m.ev==='human_resume'||m.ev==='host_resume')this.emit('resume',m.state,m.ev);
       if(m.ev==='human_end'&&m.state==='stopped')this.emit('human_end');
-      if(m.ev==='settings'){this.takeoverMode=m.takeover_mode;this.emit('settings',m);}
+      if(m.ev==='settings'){this.takeoverMode=m.takeover_mode;if(typeof m.permanent_takeover==='boolean')this.permanentTakeover=m.permanent_takeover;this.emit('settings',m);}
       const p=this.pending.get(m.id);if(p){this.pending.delete(m.id);clearTimeout(p.timer);p.resolve(m);}
     });
     proc.on('close',(code,signal)=>{
@@ -61,7 +61,7 @@ export class Guardian extends EventEmitter {
     }else await this.start();
     const id=++this.seq;
     return new Promise((resolve,reject)=>{
-      const defaultTimeout=m.op==='prompt'?95000:10000;
+      const defaultTimeout=(m.op==='prompt'||(m.op==='takeover'&&m.mode==='enable'))?95000:10000;
       const timeout=Number.isFinite(timeoutMs)&&timeoutMs>0?Math.min(defaultTimeout,Math.max(100,Math.floor(timeoutMs))):defaultTimeout;
       const requestStop=()=>{
         try{this.send({op:'stop'});}catch{}

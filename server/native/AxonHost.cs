@@ -32,11 +32,37 @@ namespace Axon
         [DllImport("shcore.dll")] internal static extern int SetProcessDpiAwareness(int value);
 
         [DllImport("user32.dll", EntryPoint="SetCursorPos")] static extern bool RawSetCursorPos(int x, int y);
-        internal static bool SetCursorPos(int x,int y) {
-            ControlFence.Check();
+        [DllImport("user32.dll")] static extern bool ClipCursor(ref RECT lpRect);
+        [DllImport("user32.dll")] static extern bool ClipCursor(IntPtr lpRect);
+        [DllImport("user32.dll")] static extern bool GetClipCursor(out RECT lpRect);
+        internal static INPUT AbsoluteMoveInput(int x,int y) {
             Point absolute=CursorPath.Normalize(new Point(x,y),SystemInformation.VirtualScreen);
             INPUT input=MouseInput(0x0001|0x8000|0x4000,0); // MOVE | ABSOLUTE | VIRTUALDESK
-            input.u.mi.dx=absolute.X;input.u.mi.dy=absolute.Y;Presence.NoteSelfInput();Inject(new INPUT[]{input});return true;
+            input.u.mi.dx=absolute.X;input.u.mi.dy=absolute.Y;
+            return input;
+        }
+        internal static bool LockCursorAt(int x,int y,out RECT previous) {
+            previous=new RECT();
+            bool hadPrevious=false;
+            try { hadPrevious=GetClipCursor(out previous); } catch { }
+            RECT pin=new RECT();pin.Left=x;pin.Top=y;pin.Right=x+1;pin.Bottom=y+1;
+            try { return ClipCursor(ref pin) && hadPrevious; } catch { return false; }
+        }
+        internal static void UnlockCursor(bool restorePrevious,RECT previous) {
+            try {
+                if(restorePrevious && previous.Right>previous.Left && previous.Bottom>previous.Top) {
+                    Screen vsScreen=null;Rectangle vs=SystemInformation.VirtualScreen;
+                    if(vsScreen==null && previous.Left<=vs.Left && previous.Top<=vs.Top && previous.Right>=vs.Right && previous.Bottom>=vs.Bottom) ClipCursor(IntPtr.Zero);
+                    else ClipCursor(ref previous);
+                } else ClipCursor(IntPtr.Zero);
+            } catch { try { ClipCursor(IntPtr.Zero); } catch { } }
+        }
+        internal static void UnclipCursor() {
+            try { ClipCursor(IntPtr.Zero); } catch { }
+        }
+        internal static bool SetCursorPos(int x,int y) {
+            ControlFence.Check();
+            INPUT input=AbsoluteMoveInput(x,y);Presence.NoteSelfInput();Inject(new INPUT[]{input});return true;
         }
         // The system timer ticks every 15.6 ms unless a process asks for
         // more. A drag sleeps a few milliseconds per hop, so without this
@@ -50,7 +76,7 @@ namespace Axon
             CursorPath path=new CursorPath(new Point(p.X,p.Y),new Point(x,y),Overlay.ScreenScale(Screen.FromPoint(new Point(x,y))),DesktopVisuals.MotionEnabled);
             path.Cap(capMs);
             int frames=path.Run(delegate(Point point) {SetCursorPos(point.X,point.Y);},ControlFence.Check);
-            System.Threading.Thread.Sleep(16);ControlFence.Check();
+            System.Threading.Thread.Sleep(capMs>=0?4:16);ControlFence.Check();
             return new Dictionary<string,object>{{"frames",frames},{"duration_ms",path.DurationMs},{"animated",path.DurationMs>0}};
         }
         internal static void RequirePhysicalPoint(int x,int y) {
@@ -91,6 +117,37 @@ namespace Axon
         // Check the whole rectangle, not five sample points: a small covering
         // window can contain private content between all those points. Walk
         // the documented Z-order relationship with cycle/length bounds.
+        internal static bool SameAppPopupWindow(IntPtr expectWindow, IntPtr candidate)
+        {
+            if (expectWindow == IntPtr.Zero || candidate == IntPtr.Zero || !IsWindow(candidate)) return false;
+            IntPtr expRoot = GetAncestor(expectWindow, 2);
+            if (expRoot == IntPtr.Zero) expRoot = expectWindow;
+            IntPtr candRoot = GetAncestor(candidate, 2);
+            if (candRoot == IntPtr.Zero) candRoot = candidate;
+            if (candRoot == expRoot || candidate == expectWindow) return true;
+            uint expPid, candPid;
+            GetWindowThreadProcessId(expRoot, out expPid);
+            GetWindowThreadProcessId(candRoot, out candPid);
+            if (expPid == 0 || expPid != candPid) return false;
+            IntPtr owner = candRoot;
+            for (int depth = 0; depth < 8 && owner != IntPtr.Zero; depth++)
+            {
+                owner = GetWindowRel(owner, 4 /* GW_OWNER */);
+                if (owner == expRoot || owner == expectWindow) return true;
+            }
+            StringBuilder cls = new StringBuilder(128);
+            GetClassName(candRoot, cls, cls.Capacity);
+            string cn = cls.ToString();
+            if (cn == "#32768" || cn == "ComboLBox" || cn == "Auto-Suggest Dropdown" ||
+                cn == "Xaml_WindowedPopupClass" || cn == "PopupHost" || cn == "DropDown" ||
+                cn == "Chrome_WidgetWin_2" || cn == "tooltips_class32") return true;
+            uint style = unchecked((uint)GetWindowLongW(candRoot, -16));
+            uint exStyle = unchecked((uint)GetWindowLongW(candRoot, -20));
+            // Transient popups/menus of the same process (WPF/Electron/Qt/GTK menus & flyouts).
+            if ((style & 0x80000000u) != 0 && ((exStyle & 0x08000088u) != 0 || (style & 0x00C00000u) == 0)) return true;
+            return false;
+        }
+
         internal static bool IsUnobscured(IntPtr h, RECT r)
         {
             if (!IsWindow(h) || r.Right <= r.Left || r.Bottom <= r.Top) return false;
@@ -99,7 +156,7 @@ namespace Axon
             for (IntPtr above=GetWindowRel(root,3);above!=IntPtr.Zero;above=GetWindowRel(above,3))
             {
                 if (!seen.Add(above) || seen.Count > 4096) return false;
-                if (!IsWindowVisible(above) || IsIconic(above) || IsCloaked(above) || Overlay.IsAnyOverlayWindow(above)) continue;
+                if (!IsWindowVisible(above) || IsIconic(above) || IsCloaked(above) || Overlay.IsAnyOverlayWindow(above) || SameAppPopupWindow(root, above)) continue;
                 RECT other; if (!GetWindowRect(above,out other)) return false;
                 if (other.Right > other.Left && other.Bottom > other.Top &&
                     other.Left < r.Right && other.Right > r.Left && other.Top < r.Bottom && other.Bottom > r.Top) return false;
@@ -225,6 +282,7 @@ namespace Axon
 
         internal static void EndExclusive()
         {
+            UnclipCursor();
             lock (_blockLock) { if (!_blocked) return; }
             try { _release.Set(); } catch { }
         }
@@ -296,15 +354,29 @@ namespace Axon
         static void Inject(INPUT[] events) {
             InputLedger.Send(events);
         }
+        static uint ButtonFlag(string button, bool down)
+        {
+            if (button == "right") return down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
+            if (button == "middle") return down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+            return down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+        }
         internal static void MouseButton(string button, bool down)
         {
-            uint f;
-            if (button == "right") f = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
-            else if (button == "middle") f = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
-            else f = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+            uint f = ButtonFlag(button, down);
             if(down) ControlFence.Check(); // releasing input must survive stop/revocation
             Presence.NoteSelfInput();
             Inject(new INPUT[] { MouseInput(f, 0) });
+        }
+        // Atomically re-pins the exact virtual-desktop pixel in the same
+        // SendInput array as the button transition so physical mouse deltas
+        // cannot interleave between cursor placement and press/release.
+        internal static void MouseButtonAt(int x, int y, string button, bool down)
+        {
+            uint f = ButtonFlag(button, down);
+            if(down) { ControlFence.Check(); RequirePhysicalPoint(x, y); }
+            INPUT move = AbsoluteMoveInput(x, y);
+            Presence.NoteSelfInput();
+            Inject(new INPUT[] { move, MouseInput(f, 0) });
         }
 
         internal static void MouseWheel(int delta, bool horizontal)
@@ -312,6 +384,15 @@ namespace Axon
             ControlFence.Check();
             Presence.NoteSelfInput();
             Inject(new INPUT[] { MouseInput(horizontal ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL, unchecked((uint)delta)) });
+        }
+
+        internal static void MouseWheelAt(int x, int y, int delta, bool horizontal)
+        {
+            ControlFence.Check();
+            RequirePhysicalPoint(x, y);
+            INPUT move = AbsoluteMoveInput(x, y);
+            Presence.NoteSelfInput();
+            Inject(new INPUT[] { move, MouseInput(horizontal ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL, unchecked((uint)delta)) });
         }
 
         // Unicode injection is keyboard-layout independent, so text types the
@@ -1887,6 +1968,47 @@ namespace Axon
             return false;
         }
 
+        static void ShiftNodeDepth(TNode node, int delta)
+        {
+            if (node == null) return;
+            node.Depth += delta;
+            if (node.Kids != null)
+                for (int i = 0; i < node.Kids.Count; i++) ShiftNodeDepth(node.Kids[i], delta);
+        }
+
+        static List<IntPtr> FindOpenPopupWindows(IntPtr mainHwnd)
+        {
+            List<IntPtr> found = new List<IntPtr>();
+            if (mainHwnd == IntPtr.Zero || !Native.IsWindow(mainHwnd)) return found;
+            IntPtr mainRoot = Native.GetAncestor(mainHwnd, 2);
+            if (mainRoot == IntPtr.Zero) mainRoot = mainHwnd;
+            try
+            {
+                Native.EnumWindows(delegate(IntPtr h, IntPtr lp)
+                {
+                    try
+                    {
+                        if (h == mainHwnd || h == mainRoot || found.Count >= 4) return true;
+                        if (!Native.IsWindowVisible(h) || Native.IsIconic(h) || Native.IsCloaked(h)) return true;
+                        if (Overlay.IsAnyOverlayWindow(h)) return true;
+                        if (!Native.SameAppPopupWindow(mainRoot, h)) return true;
+                        Native.RECT rr;
+                        if (!Native.GetWindowRect(h, out rr)) return true;
+                        if (rr.Right - rr.Left < 16 || rr.Bottom - rr.Top < 16) return true;
+                        // Skip ordinary tooltips so hover tips do not clutter menu cascades.
+                        StringBuilder cb = new StringBuilder(64);
+                        Native.GetClassName(h, cb, cb.Capacity);
+                        if (string.Equals(cb.ToString(), "tooltips_class32", StringComparison.OrdinalIgnoreCase)) return true;
+                        found.Add(h);
+                    }
+                    catch { }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            return found;
+        }
+
         static object OpSnapshot(Dictionary<string, object> a)
         {
             AutomationElement win = RequireWindow(a);
@@ -1995,11 +2117,33 @@ namespace Axon
 
             if (cachedPath)
             {
+                List<Frame> popupFrames = new List<Frame>();
+                if (hkey != 0 && walkClock.ElapsedMilliseconds < walkBudgetMs - 120)
+                {
+                    List<IntPtr> popups = FindOpenPopupWindows(new IntPtr(hkey));
+                    for (int pi = 0; pi < popups.Count; pi++)
+                    {
+                        if (walkClock.ElapsedMilliseconds >= walkBudgetMs - 100) break;
+                        try
+                        {
+                            AutomationElement pel = AutomationElement.FromHandle(popups[pi]);
+                            if (pel == null) continue;
+                            LevelFetch pf = FetchLevels(pel, Hwnd(popups[pi]), Math.Min(maxDepth, 10), 180, Math.Min(300, Math.Max(120, walkBudgetMs - (int)walkClock.ElapsedMilliseconds)));
+                            if (pf != null && pf.Root != null)
+                            {
+                                ShiftNodeDepth(pf.Root, 1);
+                                popupFrames.Add(new Frame(pf.Root));
+                            }
+                        }
+                        catch { }
+                    }
+                }
                 // Everything below is in-memory: no cross-process calls except
                 // the bounded TextPattern reads for documents and editors.
                 Stack<Frame> stack = new Stack<Frame>();
                 if (levels != null) stack.Push(new Frame(levels.Root));
                 else stack.Push(new Frame(cached, 0));
+                bool popupsInserted = popupFrames.Count == 0;
                 while (stack.Count > 0)
                 {
                     if (nodes.Count >= maxNodes) { truncated = true; break; }
@@ -2191,6 +2335,11 @@ namespace Axon
                         // The depth cut drops this element's children; say so,
                         // so the reply is not presented as the whole window.
                         try { if (el.CachedChildren != null && el.CachedChildren.Count > 0) truncated = true; } catch { }
+                    }
+                    if (!popupsInserted && f.Depth == 0)
+                    {
+                        popupsInserted = true;
+                        for (int pj = popupFrames.Count - 1; pj >= 0; pj--) stack.Push(popupFrames[pj]);
                     }
                 }
             }
@@ -2807,7 +2956,14 @@ namespace Axon
         // pointer and the window in front, and follows the same coexistence
         // rules as a physical click.
         static readonly System.Diagnostics.Stopwatch _lastStroke = new System.Diagnostics.Stopwatch();
+        static readonly System.Diagnostics.Stopwatch _lastPointer = new System.Diagnostics.Stopwatch();
         const int ChainedStrokeMs = 3000, ChainedApproachMs = 48;
+        const int ChainedPointerMs = 4000, FastPointerApproachMs = 72, ChainedPointerApproachMs = 24;
+        static int NextPointerCapMs()
+        {
+            return (_lastPointer.IsRunning && _lastPointer.ElapsedMilliseconds < ChainedPointerMs)
+                ? ChainedPointerApproachMs : FastPointerApproachMs;
+        }
 
         static object OpDrag(Dictionary<string, object> a)
         {
@@ -2847,7 +3003,7 @@ namespace Axon
             NoteWait(res, GuardDisturb(a));
             RequireForeground(expectWindow, a, res);
             IntPtr owner = Native.RootWindowAt(from[0], from[1]);
-            if (Overlay.IsAnyOverlayWindow(owner)) owner = expectWindow;
+            if (Overlay.IsAnyOverlayWindow(owner) || Native.SameAppPopupWindow(expectWindow, owner)) owner = expectWindow;
             if (owner != IntPtr.Zero && owner != expectWindow)
                 throw new AxonError("obscured", "The start point is over another window, so the drag would begin in the wrong one.",
                     "Move that window, or start from a point of the target that is actually visible.");
@@ -2874,9 +3030,8 @@ namespace Axon
             try
             {
                 Presence.NoteSelfInput();
-                res["approach_motion"]=Native.MoveCursorTo(from[0], from[1], chained ? ChainedApproachMs : -1);
-                System.Threading.Thread.Sleep(10);
-                Native.MouseButton(button, true);
+                res["approach_motion"]=Native.MoveCursorTo(from[0], from[1], chained ? ChainedApproachMs : NextPointerCapMs());
+                Native.MouseButtonAt(from[0], from[1], button, true);
                 pressed = true;
                 System.Threading.Thread.Sleep(holdMs);
                 for (int s = 1; s < path.Count; s++)
@@ -2893,10 +3048,11 @@ namespace Axon
                     }
                 }
                 System.Threading.Thread.Sleep(holdMs);
-                Native.MouseButton(button, false);
+                Native.MouseButtonAt(to[0], to[1], button, false);
                 released = true;
                 System.Threading.Thread.Sleep(10);
                 _lastStroke.Restart();
+                _lastPointer.Restart();
             }
             finally
             {
@@ -2928,9 +3084,11 @@ namespace Axon
             Dictionary<string,object> result=new Dictionary<string,object>();
             NoteWait(result,GuardDisturb(a));RequireForeground(target,a,result);
             IntPtr under=Native.RootWindowAt(point[0],point[1]);
-            if(under!=IntPtr.Zero && under!=target && !Overlay.IsAnyOverlayWindow(under))
+            if(under!=IntPtr.Zero && under!=target && !Overlay.IsAnyOverlayWindow(under) && !Native.SameAppPopupWindow(target,under))
                 throw new AxonError("obscured","Hover point belongs to another window. Observe again.","point="+point[0]+","+point[1]+" target="+target.ToInt64()+" actual="+under.ToInt64());
-            result["motion"]=Native.MoveCursorTo(point[0],point[1]);result["point"]=point;result["clicked"]=false;return result;
+            result["motion"]=Native.MoveCursorTo(point[0],point[1],NextPointerCapMs());
+            _lastPointer.Restart();
+            result["point"]=point;result["clicked"]=false;return result;
         }
 
         // The banner's live status line. Text only; an empty string clears it.
@@ -3022,11 +3180,13 @@ namespace Axon
         static void RequireForeground(IntPtr expect, Dictionary<string, object> a, Dictionary<string, object> res)
         {
             if (expect == IntPtr.Zero) return;
-            if (ControlFence.SameKeyboardWindow(expect,Native.GetForegroundWindow())) return;
+            IntPtr fg = Native.GetForegroundWindow();
+            if (ControlFence.SameKeyboardWindow(expect,fg) || Native.SameAppPopupWindow(expect,fg)) return;
             if (a != null) NoteWait(res, GuardDisturb(a));
             Native.ForceForeground(expect);
             System.Threading.Thread.Sleep(120);
-            if (!ControlFence.SameKeyboardWindow(expect,Native.GetForegroundWindow()))
+            fg = Native.GetForegroundWindow();
+            if (!ControlFence.SameKeyboardWindow(expect,fg) && !Native.SameAppPopupWindow(expect,fg))
                 throw new AxonError("window_not_focused",
                     "The target window is not in front, so keystrokes would go to whatever is.",
                     "Another app is holding the foreground, often a modal dialog. Resolve that first.");
@@ -3108,18 +3268,15 @@ namespace Axon
                 IntPtr owner = Native.RootWindowAt(point[0], point[1]);
                 // Our own chrome is not a cover: the marker, ring and cursor are
                 // click-through already, and the banner steps aside below.
-                if (Overlay.IsOwnWindow(owner)) owner = expectWindow;
+                // Same-process open popup menus/dropdowns belong to this window too;
+                // calling ForceForeground on expectWindow would close the open menu.
+                if (Overlay.IsOwnWindow(owner) || Native.SameAppPopupWindow(expectWindow, owner)) owner = expectWindow;
                 else if (Overlay.IsAnyOverlayWindow(owner))
                     throw new AxonError("obscured",
                         "Another computer-use controller's overlay covers this target. No physical click was sent.",
                         "Move that controller away or end its session, then observe again. Do not click through another controller.");
                 if (owner != IntPtr.Zero && owner != expectWindow)
                 {
-                    // Only take/exclusive may raise a covered window - those are
-                    // the modes where the user has said to drive. In share and
-                    // yield, raising it would yank the user away from whatever
-                    // they are doing in front, so instead refuse and let Claude
-                    // use the pattern path, which needs no foreground at all.
                     string m = ModeOf(a);
                     bool mayRaise = (m == "take" || m == "exclusive");
                     if (mayRaise)
@@ -3127,6 +3284,7 @@ namespace Axon
                         Native.ForceForeground(expectWindow);
                         System.Threading.Thread.Sleep(120);
                         owner = Native.RootWindowAt(point[0], point[1]);
+                        if (Overlay.IsOwnWindow(owner) || Native.SameAppPopupWindow(expectWindow, owner)) owner = expectWindow;
                     }
                     if (owner != IntPtr.Zero && owner != expectWindow)
                         throw new AxonError("obscured",
@@ -3138,24 +3296,30 @@ namespace Axon
             // The banner accepts clicks, so it would swallow one aimed at a
             // control underneath it - or worse, press its own Stop button.
             bool steppedAside = Overlay.BeginClickThrough(point[0], point[1]);
+            Native.RECT prevClip = new Native.RECT();
+            bool restoreClip = false, clipped = false;
             try
             {
-                res["motion"]=Native.MoveCursorTo(point[0], point[1]);
+                res["motion"]=Native.MoveCursorTo(point[0], point[1], NextPointerCapMs());
                 if(expectWindow!=IntPtr.Zero) {
                     IntPtr actual=Native.RootWindowAt(point[0],point[1]);
-                    if(actual!=IntPtr.Zero && actual!=expectWindow && !Overlay.IsAnyOverlayWindow(actual))throw new AxonError("obscured","The target became covered during cursor travel. Observe again before clicking.",null);
+                    if(actual!=IntPtr.Zero && actual!=expectWindow && !Overlay.IsAnyOverlayWindow(actual) && !Native.SameAppPopupWindow(expectWindow,actual))
+                        throw new AxonError("obscured","The target became covered during cursor travel. Observe again before clicking.",null);
                 }
-                System.Threading.Thread.Sleep(16);
+                restoreClip = Native.LockCursorAt(point[0], point[1], out prevClip);
+                clipped = true;
                 for (int n = 0; n < clicks; n++)
                 {
-                    Native.MouseButton(button, true);
+                    Native.MouseButtonAt(point[0], point[1], button, true);
                     System.Threading.Thread.Sleep(12);
-                    Native.MouseButton(button, false);
+                    Native.MouseButtonAt(point[0], point[1], button, false);
                     if (n < clicks - 1) System.Threading.Thread.Sleep(60);
                 }
+                _lastPointer.Restart();
             }
             finally
             {
+                if (clipped) Native.UnlockCursor(restoreClip, prevClip);
                 if (held) Native.EndExclusive();
                 if (steppedAside) Overlay.EndClickThrough();
             }
@@ -3368,6 +3532,7 @@ namespace Axon
 
                 IntPtr expRoot = Native.GetAncestor(expectWindow, 2 /* GA_ROOT */);
                 if (expRoot == IntPtr.Zero) expRoot = expectWindow;
+                if (Native.SameAppPopupWindow(expRoot, onTop)) return false;
                 return onTop != expRoot;
             }
             catch { return false; }
@@ -4013,7 +4178,7 @@ namespace Axon
                     IntPtr under = Native.RootWindowAt(wheelPoint[0], wheelPoint[1]);
                     IntPtr topRoot = Native.GetAncestor(top, 2 /* GA_ROOT */);
                     if (topRoot == IntPtr.Zero) topRoot = top;
-                    if (under != IntPtr.Zero && under != topRoot && !Overlay.IsAnyOverlayWindow(under))
+                    if (under != IntPtr.Zero && under != topRoot && !Overlay.IsAnyOverlayWindow(under) && !Native.SameAppPopupWindow(topRoot, under))
                     {
                         string m = ModeOf(a);
                         if (m != "take" && m != "exclusive")
@@ -4040,9 +4205,9 @@ namespace Axon
             bool held = Exclusive(a) && Native.BeginExclusive();
             try
             {
-                res["motion"]=Native.MoveCursorTo(wheelPoint[0], wheelPoint[1]);
-                System.Threading.Thread.Sleep(16);
-                Native.MouseWheel(amount * 120, horizontal);
+                res["motion"]=Native.MoveCursorTo(wheelPoint[0], wheelPoint[1], NextPointerCapMs());
+                Native.MouseWheelAt(wheelPoint[0], wheelPoint[1], amount * 120, horizontal);
+                _lastPointer.Restart();
             }
             finally { if (held) Native.EndExclusive(); }
             if (held) res["input_held"] = true;

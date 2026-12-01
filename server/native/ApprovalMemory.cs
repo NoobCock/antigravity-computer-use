@@ -17,6 +17,7 @@ namespace Axon {
         internal const double IdleSeconds=24*60*60;
         sealed class Record {internal double Seen;internal readonly Dictionary<string,string> Apps=new Dictionary<string,string>(StringComparer.Ordinal);}
         readonly Dictionary<string,Record> table=new Dictionary<string,Record>(StringComparer.Ordinal);
+        internal bool PermanentTakeover {get;set;}
 
         internal static double Now() {return (DateTime.UtcNow-new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc)).TotalSeconds;}
         internal int Conversations {get {return table.Count;}}
@@ -72,6 +73,7 @@ namespace Axon {
                 if(root==null||!root.ContainsKey("schema")||Convert.ToInt32(root["schema"])!=1)return memory;
                 Dictionary<string,object> sessions=root.ContainsKey("sessions")?root["sessions"] as Dictionary<string,object>:null;
                 if(sessions==null)return memory;
+                if(root.ContainsKey("permanent_takeover")&&root["permanent_takeover"] is bool)memory.PermanentTakeover=(bool)root["permanent_takeover"];
                 foreach(KeyValuePair<string,object> session in sessions) {
                     Dictionary<string,object> saved=session.Value as Dictionary<string,object>;
                     if(!Handle(session.Key)||saved==null||!saved.ContainsKey("seen")||!saved.ContainsKey("apps"))continue;
@@ -99,7 +101,9 @@ namespace Axon {
                     foreach(KeyValuePair<string,string> app in entry.Value.Apps)apps[app.Key]=app.Value;
                     sessions[entry.Key]=new Dictionary<string,object>{{"seen",Math.Floor(entry.Value.Seen)},{"apps",apps}};
                 }
-                string text=new JavaScriptSerializer().Serialize(new Dictionary<string,object>{{"schema",1},{"sessions",sessions}});
+                Dictionary<string,object> payload=new Dictionary<string,object>{{"schema",1},{"sessions",sessions}};
+                if(PermanentTakeover)payload["permanent_takeover"]=true;
+                string text=new JavaScriptSerializer().Serialize(payload);
                 if(text.Length>MaxBytes)return false;
                 string temp=file+".tmp";
                 File.WriteAllText(temp,text);

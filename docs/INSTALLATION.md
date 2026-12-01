@@ -74,7 +74,13 @@ With 1.0.6 or a host without skill discovery, tell your agent to read the instal
 
 ## Permission policy
 
-Manual direct installations default to standalone native app/session and sensitive-operation dialogs. Sidecar installations default to host-managed mode; to opt into host-managed mode explicitly for a manual direct installation, use:
+Manual direct installations default to standalone native app/session and sensitive-operation dialogs. To approve once and hand over permanent prompt-free control across turns, tasks and restarts, click **Takeover** on any permission card, toggle **Permanent takeover (no prompts)** in the floating bar's Settings menu, run `takeover enable`, or install with `--permission-mode takeover`:
+
+```powershell
+.\install.cmd --integration direct --permission-mode takeover
+```
+
+Sidecar installations default to host-managed mode; to opt into host-managed mode explicitly for a manual direct installation, use:
 
 ```powershell
 .\install.cmd --integration direct --permission-mode host-managed

@@ -298,7 +298,12 @@ namespace Axon {
             using(Font head=Face(16,true))using(Font small=Face(12,false)) {
                 Text(g,title,head,contrast?SystemColors.WindowText:PaperText,new RectangleF(PromptPad,PromptPad,width-2*PromptPad,PromptTitle));
                 using(Pen line=new Pen(contrast?SystemColors.WindowText:Color.FromArgb(26,255,255,255),1))g.DrawLine(line,PromptPad,rule+.5f,width-PromptPad,rule+.5f);
-                Text(g,PromptNote,small,contrast?SystemColors.WindowText:Mist,new RectangleF(PromptPad,rule+12,noteWidth,PromptButtonHeight));
+                Color noteColor=contrast?SystemColors.WindowText:Mist;
+                if(noteWidth>=190)Text(g,PromptNote,small,noteColor,new RectangleF(PromptPad,rule+12,noteWidth,PromptButtonHeight));
+                else using(SolidBrush brush=new SolidBrush(noteColor))using(StringFormat wrap=new StringFormat()) {
+                    wrap.LineAlignment=StringAlignment.Center;wrap.Trimming=StringTrimming.EllipsisWord;
+                    g.DrawString(PromptNote,small,brush,new RectangleF(PromptPad,rule+10,Math.Max(60,noteWidth),PromptButtonHeight+4),wrap);
+                }
                 if(app!=null)PromptAppRow(g,width,app,contrast);
             }
         }

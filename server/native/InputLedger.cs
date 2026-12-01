@@ -3,12 +3,14 @@
 using System;
 using System.IO;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 
 namespace Axon {
     internal static class InputLedger {
+        [DllImport("user32.dll")] static extern bool ClipCursor(IntPtr lpRect);
         static string FileName { get { return ControlFence.FileName + ".inputs"; } }
         static Mutex OpenMutex() {
             using(SHA256 hash=SHA256.Create()) {
@@ -58,6 +60,7 @@ namespace Axon {
         }
         static void Reject(){throw new AxonError("input_rejected","Windows rejected or partially delivered input. Observe before retrying.",null);}
         internal static void Recover() {
+            try { ClipCursor(IntPtr.Zero); } catch { }
             if(String.IsNullOrEmpty(ControlFence.FileName))return;
             using(Mutex mutex=OpenMutex()) {
                 if(!Enter(mutex))return;

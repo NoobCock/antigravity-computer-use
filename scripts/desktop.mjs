@@ -6,7 +6,7 @@ import {fileURLToPath} from 'node:url';
 import {spawn} from 'node:child_process';
 import {dataDir} from '../server/build.mjs';
 import {VERSION,BUILD_ID} from '../server/version.mjs';
-import {TOOLS,validate} from '../server/desktop-tools.mjs';
+import {TOOLS,MAX_CHAIN_STEPS,validate} from '../server/desktop-tools.mjs';
 import {parseArguments,parseRunArguments} from './arguments.mjs';
 import {storageOperation} from '../server/storage.mjs';
 import {loadDeployment,applyDeployment} from '../server/deployment.mjs';
@@ -213,9 +213,10 @@ export async function main(){
     console.log('Native desktop skill (no MCP)\n'+commandList()+'\nAntigravity: reuse the installed App sidecar; isolated exebox terminals cannot start visible-desktop control. The human starter runs on the normal Windows desktop. Interactive external terminals may use start or foreground serve. Start with ready --apps for an open window, or ready --launch APP for the first observed frame of a new app. Fast path: snapshot --hwnd 123; click --hwnd 123 --observation-id FRAME --index 7 --reason "Open settings". Named action flags return a compact tree without a new image unless --image is requested. Read the tree first; open the actual image.path only for pixel targets or visual checks. Use --text-file for generated bulk text. Fast batches: run --hwnd 123 --observation-id FRAME --reason "Import sample" --step click --index 7 --risk routine --step file_dialog --path "D:/sample.png" --action open --entry-method clipboard. Owner/frame/reason precede all --step groups. No JSON/plan file is needed; the final step returns an image by default. No per-action request/result files or JPEG copies are needed. One describe call can fetch multiple schemas; do not interrogate every command at startup. JSON inline and --request FILE remain supported; --json retains full output. Esc stops and ends the task; report and wait for the human, then ready starts fresh.');return;
   }
   const jsonMode=rest[0]==='--json';if(jsonMode)rest.shift();
+  if(command==='takeover'&&rest.length>=1&&['status','enable','disable'].includes(rest[0]))rest.splice(0,1,'--mode',rest[0]);
   replyMode=jsonMode||(rest.length&&(!rest[0].startsWith('--')||rest[0]==='--request'))?'json':'brief';
   const schema=describeCommand(command).inputSchema;
-  const args=command==='run'?parseRunArguments(schema,rest,describeCommand):parseArguments(schema,rest);
+  const args=command==='run'?parseRunArguments(schema,rest,describeCommand):command==='chain'?parseRunArguments(schema,rest,describeCommand,{maxSteps:MAX_CHAIN_STEPS}):parseArguments(schema,rest);
   let startup;
   if(command==='ready')startup=readyOptions(args);
   else if(TOOLS.some(tool=>tool.name==='computer_'+command))validate('computer_'+command,args);
@@ -249,7 +250,7 @@ export async function main(){
     }
     // Fixed deployment policy: never accept permission overrides in an action.
     // Host-managed is opt-in at installation; default is local human dialogs.
-    if(!['standalone','host-managed'].includes(policy.permission_mode))throw Error('Invalid installed desktop policy');
+    if(!['standalone','host-managed','takeover'].includes(policy.permission_mode))throw Error('Invalid installed desktop policy');
     const child=spawn(process.execPath,[fileURLToPath(new URL('../server/desktop-service.mjs',import.meta.url)),'--serve'],{detached:true,windowsHide:true,stdio:'ignore',env:{...process.env,AGCU_PERMISSION_MODE:policy.permission_mode}});child.unref();
     for(let i=0;i<100;i++){
       await new Promise(resolve=>setTimeout(resolve,100));

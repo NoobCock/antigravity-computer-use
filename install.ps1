@@ -105,7 +105,7 @@ function Expand-ComputerUseBundle {
 
 function Invoke-ComputerUseInstall {
     param([string]$CacheDirectory, [string]$Target, [string]$PermissionMode)
-    if ($PermissionMode -and $PermissionMode -notin @('standalone', 'host-managed')) { throw 'Invalid permission mode.' }
+    if ($PermissionMode -and $PermissionMode -notin @('standalone', 'host-managed', 'takeover')) { throw 'Invalid permission mode.' }
     if ([Environment]::OSVersion.Platform -ne 'Win32NT' -or ![Environment]::Is64BitOperatingSystem) { throw 'Computer Use currently requires Windows x64.' }
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'

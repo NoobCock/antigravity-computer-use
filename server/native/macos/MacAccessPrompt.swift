@@ -221,6 +221,7 @@ final class MacPromptCardView: NSView {
     // The text body, when the card shows the request as text.
     var body: NSTextView { (content as? MacPromptTextBody)?.text ?? NSTextView() }
     var scroll: NSView { content }
+    let takeover = MacPromptButton(title: "Takeover", filled: false)
     let allow = MacPromptButton(title: "Allow", filled: true)
     let deny = MacPromptButton(title: "Deny", filled: false)
     let margin: CGFloat
@@ -254,11 +255,13 @@ final class MacPromptCardView: NSView {
         let ring = MacDesign.promptRing, across = MacDesign.promptButtonWidth + 2 * ring, down = MacDesign.promptButtonHeight + 2 * ring
         deny.frame = NSRect(x: margin + width - pad - MacDesign.promptButtonWidth - ring, y: margin + row - ring, width: across, height: down)
         allow.frame = NSRect(x: deny.frame.minX - MacDesign.promptButtonGap - MacDesign.promptButtonWidth, y: deny.frame.minY, width: across, height: down)
+        takeover.frame = NSRect(x: allow.frame.minX - MacDesign.promptButtonGap - MacDesign.promptButtonWidth, y: deny.frame.minY, width: across, height: down)
+        takeover.setAccessibilityLabel("Takeover — approve once and allow permanently without prompts")
         card.size.height = row + MacDesign.promptButtonHeight + pad
         frame = NSRect(x: 0, y: 0, width: width + 2 * margin, height: card.height + 2 * margin)
         // Deny first in the key loop: it holds the focus when the prompt opens.
-        deny.nextKeyView = allow; allow.nextKeyView = content.keyView; content.keyView.nextKeyView = deny
-        [content, allow, deny].forEach(addSubview)
+        deny.nextKeyView = allow; allow.nextKeyView = takeover; takeover.nextKeyView = content.keyView; content.keyView.nextKeyView = deny
+        [content, takeover, allow, deny].forEach(addSubview)
         setAccessibilityElement(true); setAccessibilityRole(.group); setAccessibilityLabel(title)
     }
     required init?(coder: NSCoder) { fatalError("unused") }
@@ -270,7 +273,7 @@ final class MacPromptCardView: NSView {
                   content: MacPromptAppBody(app, details: details, width: inner),
                   heading: "Allow \(host.isEmpty ? "the agent" : host) to use this app?")
     }
-    var noteWidth: CGFloat { allow.frame.minX + MacDesign.promptRing - (margin + MacDesign.promptPad) - 12 }
+    var noteWidth: CGFloat { takeover.frame.minX + MacDesign.promptRing - (margin + MacDesign.promptPad) - 12 }
     override func draw(_ dirtyRect: NSRect) {
         let contrast = MacDesign.increaseContrast
         let shape = NSBezierPath(roundedRect: card, xRadius: MacDesign.promptRadius, yRadius: MacDesign.promptRadius)
@@ -330,9 +333,13 @@ enum MacAccessPrompt {
         panel.sharingType = .none
         return panel
     }
-    // Runs the prompt modally. Returns true only for an explicit Allow.
+    // Runs the prompt modally. Returns true only for an explicit Allow or Takeover.
     // onPanel lets the guardian abort it on Stop; the expiry denies.
     static func run(message: String, fallback: String, bar: NSRect?, onPanel: (NSPanel?) -> Void, timedOut: inout Bool, card: MacPromptCardView? = nil) -> Bool {
+        var choseTakeover = false
+        return runChoice(message: message, fallback: fallback, bar: bar, onPanel: onPanel, timedOut: &timedOut, choseTakeover: &choseTakeover, card: card)
+    }
+    static func runChoice(message: String, fallback: String, bar: NSRect?, onPanel: (NSPanel?) -> Void, timedOut: inout Bool, choseTakeover: inout Bool, card: MacPromptCardView? = nil) -> Bool {
         let view = card ?? MacPromptCardView(message: message, fallback: fallback)
         let screen = (bar.flatMap { b in NSScreen.screens.first { $0.frame.intersects(b) } } ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -342,18 +349,15 @@ enum MacAccessPrompt {
         panel.isMovableByWindowBackground = true   // the card body (title strip, note) drags it
         panel.title = view.title; panel.setAccessibilitySubrole(.dialog); panel.setAccessibilityTitle(view.title)
         panel.contentView = view
-        let deny = view.deny, allow = view.allow
+        let deny = view.deny, allow = view.allow, takeover = view.takeover
         deny.keyEquivalent = "\r"   // Return means Deny
         deny.target = Stopper.shared; deny.action = #selector(Stopper.deny)
         allow.target = Stopper.shared; allow.action = #selector(Stopper.allow)
+        takeover.target = Stopper.shared; takeover.action = #selector(Stopper.takeover)
         panel.onDeny = { Stopper.shared.deny() }
         panel.initialFirstResponder = deny
         onPanel(panel)
-        // Ask to become the active app so Return and Esc reach the card. macOS
-        // may refuse a background helper; the card is shown regardless and a
-        // click on it gives it the keyboard.
         if #available(macOS 14.0, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
-        // It appears and disappears at once: live controls are not scaled.
         panel.orderFrontRegardless(); panel.makeKey(); panel.makeFirstResponder(deny)
         var expired = false
         let expiry = Timer(timeInterval: MacDesign.promptTimeout, repeats: false) { _ in expired = true; NSApp.abortModal() }
@@ -362,11 +366,13 @@ enum MacAccessPrompt {
         expiry.invalidate(); panel.orderOut(nil); onPanel(nil)
         NSApp.deactivate()
         timedOut = expired
-        return response == .OK && !expired
+        choseTakeover = response == .continue && !expired
+        return (response == .OK || response == .continue) && !expired
     }
     final class Stopper: NSObject {
         static let shared = Stopper()
         @objc func allow() { NSApp.stopModal(withCode: .OK) }
+        @objc func takeover() { NSApp.stopModal(withCode: .continue) }
         @objc func deny() { NSApp.stopModal(withCode: .cancel) }
     }
     // The bench's pictures: the same view, drawn offscreen. Writes PNGs.

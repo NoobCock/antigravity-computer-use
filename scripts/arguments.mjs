@@ -65,6 +65,7 @@ export function parseArguments(schema,words,{read=readText,defaultImage=false}={
 // A shell-safe batch needs no JSON quoting or temporary plan-file tool call.
 // Owner/frame/reason precede the first --step; all later flags belong to steps.
 export function parseRunArguments(schema,words,describe,options={}){
+ const maxSteps=options.maxSteps??8;
  const first=words.indexOf('--step');if(first<0)return parseArguments(schema,words,options);
  const root=parseArguments(schema,words.slice(0,first),options);
  if(Object.hasOwn(root,'steps'))bad('Do not mix --step groups with JSON/file steps.');
@@ -75,7 +76,7 @@ export function parseRunArguments(schema,words,describe,options={}){
   const from=++i;while(i<words.length&&words[i]!=='--step')i++;
   groups.push({kind,words:words.slice(from,i)});
  }
- if(groups.length>8)bad('A batch accepts at most eight steps.');
+ if(groups.length>maxSteps)bad(maxSteps===8?'A batch accepts at most eight steps.':`A chain accepts at most ${maxSteps} steps.`);
  root.steps=groups.map(({kind,words},i)=>{
   const step=parseArguments(describe(kind).inputSchema,words,{...options,defaultImage:i===groups.length-1});
   if(Object.hasOwn(step,'hwnd')||Object.hasOwn(step,'observation_id'))bad('A batch step cannot replace its owner or frame.');

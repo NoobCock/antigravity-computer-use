@@ -98,6 +98,8 @@ final class MacControlPanel: NSPanel {
 
 final class MacVisuals: NSObject {
     var onStop: (() -> Void)?
+    var onToggleTakeover: (() -> Void)?
+    var permanentTakeover = false
     var panel: MacControlPanel?
     var barView: MacBarView?
     let menu = MacBarMenu()
@@ -154,6 +156,7 @@ final class MacVisuals: NSObject {
         loadPlacement()
         let value = (try? Data(contentsOf: dir.appendingPathComponent("control-preferences.json"))).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
         recordVisuals = (value?["record_visuals"] as? Bool) == true
+        permanentTakeover = (value?["permanent_takeover"] as? Bool) == true
     }
     func build() {
         guard panel == nil else { return }
@@ -356,6 +359,7 @@ final class MacVisuals: NSObject {
          MacMenuItem(id: 2, text: "Move bar", note: Self.dockLabel(dock), chevron: true),
          // One press steps to the next level; the glow changes at once.
          MacMenuItem(id: 3, text: "Glow brightness", note: windowGlow.level.title),
+         MacMenuItem(id: 4, text: "Permanent takeover (no prompts)", ticks: true, checked: permanentTakeover),
          MacMenuItem(kind: "rule"), MacMenuItem(kind: "foot")]
     }
     func dockMenu() -> [MacMenuItem] {
@@ -370,6 +374,9 @@ final class MacVisuals: NSObject {
         case 3:
             windowGlow.level = windowGlow.level == .soft ? .medium : windowGlow.level == .medium ? .bright : .soft
             if let dir = preferenceDirectory { windowGlow.level.save(in: dir) }
+            menu.refresh(mainMenu())
+        case 4:
+            onToggleTakeover?()
             menu.refresh(mainMenu())
         case 10..<(10 + MacBarPlacement.docks.count): menu.dismiss(atOnce: false); moveToDock(MacBarPlacement.docks[id - 10])
         case 20: menu.dismiss(atOnce: false); moveToDock("top-centre")

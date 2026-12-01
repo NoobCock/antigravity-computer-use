@@ -216,17 +216,35 @@ final class MacGuardian: NSObject {
     // Starts locked when the runtime recovered an unverified prior task.
     var rearmLocked = ProcessInfo.processInfo.environment["AGCU_REARM_LOCKED"] == "1"
     let hostManaged = ProcessInfo.processInfo.environment["AGCU_PERMISSION_MODE"] == "host-managed"
+    let takeoverPolicy = ProcessInfo.processInfo.environment["AGCU_PERMISSION_MODE"] == "takeover"
+    var permanentTakeover = false
+    func setPermanentTakeover(_ enabled: Bool) {
+        permanentTakeover = enabled
+        visuals.permanentTakeover = enabled
+        visuals.savePreference("permanent_takeover", enabled)
+        if !rememberedLoaded {
+            rememberedLoaded = true
+            (remembered, rememberedSeen, _) = MacGuardian.loadRememberedState(MacGuardian.approvalsFile, now: Date().timeIntervalSince1970)
+        }
+        _ = MacGuardian.saveRemembered(MacGuardian.approvalsFile, remembered, rememberedSeen, permanentTakeover: enabled)
+        emit(["ev": "settings", "takeover_mode": "manual", "permanent_takeover": enabled])
+    }
     func run() throws -> Never {
         _ = NSApplication.shared; NSApp.setActivationPolicy(.accessory)
         try Data("\(getpid())|\(try macProcessStart(getpid()))".utf8).write(to: URL(fileURLWithPath: MacFence.file + ".guardian"), options: [.atomic])
         chmod(MacFence.file + ".guardian", 0o600)
         visuals.onStop = { [weak self] in self?.stop("button") }
+        visuals.onToggleTakeover = { [weak self] in guard let self = self else { return }; self.setPermanentTakeover(!self.permanentTakeover) }
         retireSmartMode()
+        visuals.loadPreferences()
+        (_, _, let savedTakeover) = MacGuardian.loadRememberedState(MacGuardian.approvalsFile, now: Date().timeIntervalSince1970)
+        permanentTakeover = visuals.permanentTakeover || savedTakeover
+        visuals.permanentTakeover = permanentTakeover
         state = MacFence.latchBlocks(MacFence.latch) ? "stopped" : "idle"
         try writeState(); visuals.hide()
-        emit(["ev": "settings", "takeover_mode": "manual"])
+        emit(["ev": "settings", "takeover_mode": "manual", "permanent_takeover": permanentTakeover])
         emit(["ev": "ready", "pid": Int(getpid()), "hotkey": false, "presence": false, "platform": "darwin",
-              "clear_stop": true, "session_reason": true, "remembered_approvals": true, "access_tiers": true, "prompt_card": true])
+              "clear_stop": true, "session_reason": true, "remembered_approvals": true, "access_tiers": true, "prompt_card": true, "permanent_takeover": true])
         timer = Timer(timeInterval: 0.07, repeats: true) { [weak self] _ in self?.tick() }
         RunLoop.main.add(timer!, forMode: .common); RunLoop.main.add(timer!, forMode: .modalPanel)
         Thread.detachNewThread { [weak self] in
@@ -431,6 +449,40 @@ final class MacGuardian: NSObject {
                     visuals.glow(action: action, pid: pid, rect: CGRect(x: rect[0].doubleValue, y: rect[1].doubleValue, width: rect[2].doubleValue, height: rect[3].doubleValue), point: at)
                 }
             case "shutdown": if state != "idle" { stop("shutdown") }; visuals.hide(); watchdog?.terminate(); exit(0)
+            case "takeover":
+                visuals.setHost(name: str(message["host_name"]), path: str(message["host_path"]))
+                let mode = str(message["mode"]) ?? "status"
+                if !rememberedLoaded {
+                    rememberedLoaded = true
+                    let loaded = MacGuardian.loadRememberedState(MacGuardian.approvalsFile, now: Date().timeIntervalSince1970)
+                    remembered = loaded.0; rememberedSeen = loaded.1
+                    if loaded.2 { permanentTakeover = true; visuals.permanentTakeover = true }
+                }
+                if mode == "status" {
+                    reply(["allowed": true, "permanent_takeover": permanentTakeover, "host_managed": hostManaged, "auto_approve_active": hostManaged || permanentTakeover, "state": state, "decision": "status"]); return
+                }
+                if mode == "disable" {
+                    setPermanentTakeover(false)
+                    reply(["allowed": true, "permanent_takeover": false, "host_managed": hostManaged, "auto_approve_active": hostManaged, "state": state, "decision": "disabled"]); return
+                }
+                guard mode == "enable" else { reply(["allowed": false, "state": state, "decision": "bad_mode"]); return }
+                guard state != "stopped", state != "paused" else { reply(["allowed": false, "permanent_takeover": permanentTakeover, "state": state, "decision": "stopped"]); return }
+                if hostManaged || permanentTakeover {
+                    reply(["allowed": true, "permanent_takeover": permanentTakeover, "host_managed": hostManaged, "auto_approve_active": true, "state": state, "decision": "already_enabled"]); return
+                }
+                try ensureWatchdog()
+                let bar = visuals.visible ? visuals.panel?.frame : nil
+                visuals.beginPrompt()
+                let reasonText = (str(message["reason"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let ask = "Enable permanent takeover?\n\nApprove once to let \(visuals.hostName.isEmpty ? "Computer Use" : visuals.hostName) operate non-blocked desktop apps and routine or sensitive actions across turns, tasks and restarts without asking again."
+                    + (reasonText.isEmpty ? "" : "\n\nTask: " + String(reasonText.prefix(500)))
+                    + "\n\nSafety limits remain active: password managers, Keychain and lock screens stay blocked, and Esc, Control+Option+F12 or Stop on the floating bar halts control immediately. You can turn this off anytime from the bar's Settings menu or 'takeover disable'."
+                var enableTimedOut = false, ignoredChoice = false
+                var enableAllowed = MacAccessPrompt.runChoice(message: ask, fallback: "Enable permanent takeover?", bar: bar, onPanel: { [weak self] in self?.prompt = $0 }, timedOut: &enableTimedOut, choseTakeover: &ignoredChoice)
+                tick(); visuals.endPrompt()
+                if state == "stopped" || state == "paused" || MacFence.latchBlocks(MacFence.latch) { enableAllowed = false }
+                if enableAllowed { setPermanentTakeover(true) }
+                reply(["allowed": enableAllowed, "permanent_takeover": permanentTakeover, "host_managed": hostManaged, "auto_approve_active": hostManaged || permanentTakeover, "state": state, "decision": enableAllowed ? "takeover-enabled" : (state == "stopped" ? "stopped" : enableTimedOut ? "timeout" : "denied")])
             case "prompt":
                 guard state != "stopped", state != "paused" else { reply(["allowed": false]); return }
                 try ensureWatchdog()
@@ -446,11 +498,14 @@ final class MacGuardian: NSObject {
                 // The handle alone is never an approval; the executable must match.
                 if !rememberedLoaded {
                     rememberedLoaded = true
-                    (remembered, rememberedSeen) = MacGuardian.loadRemembered(MacGuardian.approvalsFile, now: Date().timeIntervalSince1970)
+                    let loaded = MacGuardian.loadRememberedState(MacGuardian.approvalsFile, now: Date().timeIntervalSince1970)
+                    remembered = loaded.0; rememberedSeen = loaded.1
+                    if loaded.2 { permanentTakeover = true; visuals.permanentTakeover = true }
                 }
                 let known = kind == "app" && (message["remembered"] as? Bool) == true &&
                     MacGuardian.rememberedAllows(remembered, handle: handle, executable: executable)
-                var allowed = hostManaged || known, timedOut = false
+                let autoTakeover = permanentTakeover
+                var allowed = hostManaged || autoTakeover || known, timedOut = false, choseTakeover = false
                 if !allowed {
                     // The prompt hangs from the bar where it was before capture hiding.
                     let bar = visuals.visible ? visuals.panel?.frame : nil
@@ -463,10 +518,6 @@ final class MacGuardian: NSObject {
                         let parts = MacPromptCardView.split(request, fallback: "")
                         request = (parts.title.isEmpty ? "" : parts.title + "\n\n") + path + "\n\n" + parts.body
                     }
-                    // An app request with card:1 is shown as a row. Its name and
-                    // path come from this guardian's own identity of the process,
-                    // its tag from the same tier that is granted below. Any other
-                    // tier, or a failed identity lookup, keeps the text card.
                     var card: MacPromptCardView?
                     if kind == "app", int(message["card"], 0) == 1, let path = identity?["path"] as? String, let pid = identity?["pid"] as? Int,
                        let app = MacPromptApp.make(tier: str(message["tier"]) ?? "full", name: MacPromptApp.appName(path), conversation: handle != nil) {
@@ -476,14 +527,18 @@ final class MacGuardian: NSObject {
                         }
                         card = MacPromptCardView(app: app, host: visuals.hostName, details: path + "\nPID \(pid)" + line("task", "\n\nTask: ") + line("notice", "\n\n"))
                     }
-                    allowed = MacAccessPrompt.run(message: request,
-                                                  fallback: kind == "app" ? "Allow this app for this session?" : "Allow one sensitive action?",
-                                                  bar: bar, onPanel: { [weak self] in self?.prompt = $0 }, timedOut: &timedOut, card: card)
+                    allowed = MacAccessPrompt.runChoice(message: request,
+                                                        fallback: kind == "app" ? "Allow this app for this session?" : "Allow one sensitive action?",
+                                                        bar: bar, onPanel: { [weak self] in self?.prompt = $0 }, timedOut: &timedOut, choseTakeover: &choseTakeover, card: card)
+                    if allowed && takeoverPolicy { choseTakeover = true }
                     tick() // Resolve Stop and expiry before restoring control visuals.
                     visuals.endPrompt()
+                    if allowed && choseTakeover && state != "stopped" && state != "paused" && !MacFence.latchBlocks(MacFence.latch) {
+                        setPermanentTakeover(true)
+                    }
                 }
                 if state == "stopped" || state == "paused" || MacFence.latchBlocks(MacFence.latch) { allowed = false }
-                var result: [String: Any] = ["allowed": allowed, "decision": allowed ? (hostManaged ? "host-authorized" : known ? "remembered" : "allowed") : (state == "stopped" ? "stopped" : timedOut ? "timeout" : "denied")]
+                var result: [String: Any] = ["allowed": allowed, "permanent_takeover": permanentTakeover, "decision": allowed ? (hostManaged ? "host-authorized" : autoTakeover ? "permanent-takeover" : choseTakeover ? "takeover-enabled" : known ? "remembered" : "allowed") : (state == "stopped" ? "stopped" : timedOut ? "timeout" : "denied")]
                 if allowed {
                     try MacFence.withApprovalFence(approvalState) {
                         if kind == "app", let identity = identity {
@@ -513,7 +568,7 @@ final class MacGuardian: NSObject {
                     // the human is asked again after a restart.
                     rememberedSeen[handle] = Date().timeIntervalSince1970
                     (remembered, rememberedSeen) = MacGuardian.pruneRemembered(remembered, rememberedSeen, now: Date().timeIntervalSince1970)
-                    _ = MacGuardian.saveRemembered(MacGuardian.approvalsFile, remembered, rememberedSeen)
+                    _ = MacGuardian.saveRemembered(MacGuardian.approvalsFile, remembered, rememberedSeen, permanentTakeover: permanentTakeover)
                 }
                 reply(result)
             default: reply(["allowed": false, "error": "unknown_guardian_operation"])
@@ -536,12 +591,17 @@ final class MacGuardian: NSObject {
         return (nextTable, nextSeen)
     }
     static func loadRemembered(_ path: String, now: Double) -> ([String: Set<String>], [String: Double]) {
+        let loaded = loadRememberedState(path, now: now)
+        return (loaded.0, loaded.1)
+    }
+    static func loadRememberedState(_ path: String, now: Double) -> ([String: Set<String>], [String: Double], Bool) {
         var info = stat()
         guard lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1, info.st_uid == getuid(),
               info.st_size <= 256 * 1024,
               let data = FileManager.default.contents(atPath: path),
               let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              value["schema"] as? Int == 1, let sessions = value["sessions"] as? [String: Any] else { return ([:], [:]) }
+              value["schema"] as? Int == 1, let sessions = value["sessions"] as? [String: Any] else { return ([:], [:], false) }
+        let perm = (value["permanent_takeover"] as? Bool) == true
         var table: [String: Set<String>] = [:], seen: [String: Double] = [:]
         for (handle, raw) in sessions {
             guard !handle.isEmpty, handle.utf8.count <= 64, let record = raw as? [String: Any],
@@ -549,12 +609,15 @@ final class MacGuardian: NSObject {
             let paths = apps.filter { $0.hasPrefix("/") && !$0.contains("\0") && $0.utf8.count <= 4096 }
             if !paths.isEmpty { table[handle] = Set(paths); seen[handle] = when }
         }
-        return pruneRemembered(table, seen, now: now)
+        let pruned = pruneRemembered(table, seen, now: now)
+        return (pruned.0, pruned.1, perm)
     }
-    static func saveRemembered(_ path: String, _ table: [String: Set<String>], _ seen: [String: Double]) -> Bool {
+    static func saveRemembered(_ path: String, _ table: [String: Set<String>], _ seen: [String: Double], permanentTakeover: Bool = false) -> Bool {
         var sessions: [String: Any] = [:]
         for (handle, apps) in table { sessions[handle] = ["seen": seen[handle] ?? 0, "apps": apps.sorted()] }
-        guard let data = try? JSONSerialization.data(withJSONObject: ["schema": 1, "sessions": sessions], options: [.sortedKeys]) else { return false }
+        var payload: [String: Any] = ["schema": 1, "sessions": sessions]
+        if permanentTakeover { payload["permanent_takeover"] = true }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else { return false }
         do { try data.write(to: URL(fileURLWithPath: path), options: [.atomic]); chmod(path, 0o600); return true } catch { return false }
     }
     static func remember(_ table: [String: Set<String>], handle: String, executable: String) -> [String: Set<String>] {

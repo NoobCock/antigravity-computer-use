@@ -1,0 +1,311 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {EventEmitter} from 'node:events';
+import {spawnSync} from 'node:child_process';
+import {Runtime, appKey} from '../server/runtime.mjs';
+import {TOOLS, MAX_CHAIN_STEPS, call, validate} from '../server/desktop-tools.mjs';
+import {parseArguments, parseRunArguments} from '../scripts/arguments.mjs';
+import {describeCommand} from '../scripts/desktop.mjs';
+import {loadDeployment} from '../server/deployment.mjs';
+import {testDirectory} from './paths.mjs';
+
+test('native C# anti-drift cursor trajectory caps and permanent takeover persistence', {skip: process.platform !== 'win32'}, () => {
+  const dir = testDirectory('fork-native-tests');
+  fs.mkdirSync(dir, {recursive: true});
+  const exe = path.join(dir, 'ForkNativeTests.exe');
+  const compiler = path.join(process.env.WINDIR || 'C:\\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
+  const built = spawnSync(compiler, [
+    '-nologo',
+    '-r:System.Drawing.dll',
+    '-r:System.Web.Extensions.dll',
+    '-out:' + exe,
+    path.resolve('server/native/ApprovalMemory.cs'),
+    path.resolve('server/native/AtomicFile.cs'),
+    path.resolve('server/native/CursorMotion.cs'),
+    path.resolve('tests/ForkNativeTests.cs')
+  ], {windowsHide: true, encoding: 'utf8'});
+  assert.equal(built.status, 0, built.stdout + built.stderr);
+  const run = spawnSync(exe, [dir], {windowsHide: true, encoding: 'utf8'});
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  assert.match(run.stdout, /TOTAL 10/);
+});
+
+test('Windows AxonHost injects atomic [AbsoluteMoveInput, MouseInput] pairs and clips cursor during click', () => {
+  const hostSource = fs.readFileSync(path.resolve('server/native/AxonHost.cs'), 'utf8');
+  assert.match(hostSource, /internal static void MouseButtonAt\(int x, int y, string button, bool down\)/);
+  assert.match(hostSource, /Inject\(new INPUT\[\] \{ move, MouseInput\(f, 0\) \}\);/);
+  assert.match(hostSource, /restoreClip = Native\.LockCursorAt\(point\[0\], point\[1\], out prevClip\);/);
+  assert.match(hostSource, /if \(clipped\) Native\.UnlockCursor\(restoreClip, prevClip\);/);
+  assert.match(hostSource, /internal static bool SameAppPopupWindow\(IntPtr expectWindow, IntPtr candidate\)/);
+  assert.match(hostSource, /static List<IntPtr> FindOpenPopupWindows\(IntPtr mainHwnd\)/);
+});
+
+function makeMockRuntime({permissionMode = 'standalone', permanentTakeover = false} = {}) {
+  const calls = [];
+  const prompts = [];
+  const guardian = new EventEmitter();
+  guardian.permanentTakeover = permanentTakeover;
+  guardian.send = () => true;
+  guardian.request = async msg => {
+    if (msg.op === 'activate') return {allowed: true, state: 'active'};
+    if (msg.op === 'capture') return {allowed: true};
+    if (msg.op === 'avoid_input') return {allowed: true, moved: false};
+    if (msg.op === 'show_controls') return {state: 'idle', controls_visible: true, desktop_context: {interactive: true}};
+    if (msg.op === 'takeover') {
+      if (msg.mode === 'enable') guardian.permanentTakeover = true;
+      if (msg.mode === 'disable') guardian.permanentTakeover = false;
+      return {
+        allowed: true,
+        permanent_takeover: guardian.permanentTakeover,
+        host_managed: permissionMode === 'host-managed',
+        auto_approve_active: permissionMode === 'host-managed' || guardian.permanentTakeover,
+        decision: msg.mode === 'enable' ? 'takeover-enabled' : msg.mode,
+        state: 'active'
+      };
+    }
+    return {allowed: true, state: 'active'};
+  };
+  guardian.prompt = async msg => {
+    prompts.push(msg);
+    if (guardian.permanentTakeover) {
+      return {
+        allowed: true,
+        permanent_takeover: true,
+        decision: 'permanent-takeover',
+        ...(msg.kind === 'action' ? {permit: '0'.repeat(32)} : {})
+      };
+    }
+    const choseTakeover = guardian.clickTakeoverOnNextPrompt === true;
+    if (choseTakeover) {
+      guardian.clickTakeoverOnNextPrompt = false;
+      guardian.permanentTakeover = true;
+    }
+    return {
+      allowed: true,
+      permanent_takeover: guardian.permanentTakeover,
+      decision: choseTakeover ? 'takeover-enabled' : 'allowed',
+      ...(msg.kind === 'action' ? {permit: '1'.repeat(32)} : {})
+    };
+  };
+
+  let snapSeq = 0;
+  let rect = [100, 80, 1000, 700];
+  let menuPhase = 0;
+  const driver = {
+    epoch: 1,
+    info: {pid: 4242, hud_avoidance: true},
+    async abort() {},
+    async call(op, payload) {
+      calls.push({op, payload});
+      if (op === 'identity') {
+        return {
+          result: {
+            hwnd: 77,
+            pid: 5500,
+            started: '133700',
+            path: 'C:\\Apps\\CanvasDraw.exe',
+            process: 'CanvasDraw',
+            title: 'Canvas Editor',
+            class: 'CanvasMain',
+            root: 77,
+            owner: 0,
+            visible: true,
+            minimized: false,
+            cloaked: false,
+            other_desktop: false,
+            foreground: true,
+            listed: true,
+            overlay: false,
+            rect,
+            key: appKey({pid: 5500, started: '133700', path: 'C:\\Apps\\CanvasDraw.exe'})
+          }
+        };
+      }
+      if (op === 'list_apps') {
+        throw new Error('list_apps should not be called when identity.listed is true');
+      }
+      if (op === 'authorize') {
+        const sensitive = payload.__risk !== 'routine' || ['paste', 'file_dialog', 'open', 'close_window'].includes(op);
+        return {result: {sensitive, label: 'Menu target'}};
+      }
+      if (op === 'click') {
+        menuPhase++;
+        return {result: {method: 'physical', point: payload.point || [140, 110]}};
+      }
+      if (op === 'snapshot') {
+        snapSeq++;
+        const nodes = [
+          {i: 0, role: 'Window', depth: 0, name: 'Studio Editor', rect},
+          {i: 1, role: 'MenuItem', depth: 1, name: 'File', rect: [110, 90, 40, 24], patterns: ['Invoke']},
+          ...(menuPhase >= 1 ? [{i: 2, role: 'MenuItem', depth: 1, name: 'Export', rect: [110, 120, 80, 24], patterns: ['ExpandCollapse', 'Invoke']}] : []),
+          ...(menuPhase >= 2 ? [{i: 3, role: 'MenuItem', depth: 2, name: 'PNG Image', rect: [195, 120, 100, 24], patterns: ['Invoke']}] : []),
+          {i: 4, role: 'Edit', depth: 1, name: 'File name', rect: [220, 260, 200, 28], patterns: ['Value']}
+        ];
+        return {result: {snapshot_id: 's' + snapSeq, nodes, truncated: false}};
+      }
+      if (op === 'screenshot') {
+        return {
+          result: {
+            width: 1000,
+            height: 700,
+            scale: 1,
+            source: rect,
+            window: rect,
+            client: rect,
+            mime: 'image/jpeg',
+            data: Buffer.from('jpg').toString('base64')
+          }
+        };
+      }
+      return {result: {ok: true}};
+    }
+  };
+
+  const runtime = new Runtime({
+    driver,
+    guardian,
+    permissionMode,
+    sessions: {register() {}, close() {}, async withInput(_op, _t, fn) { return fn(); }},
+    latchFile: null,
+    taskFile: null
+  });
+  return {runtime, guardian, calls, prompts, setRect(next) { rect = next; }};
+}
+
+test('computer_chain executes multi-step cascading menus and pixel sequences with zero intermediate screenshots', async () => {
+  const {runtime, calls} = makeMockRuntime({permanentTakeover: true});
+  try {
+    await runtime.ready();
+    const first = await call(runtime, 'computer_snapshot', {hwnd: 77, with_image: true, reason: 'Initial frame'});
+    assert.ok(first.image?.data, 'initial snapshot has screenshot');
+    calls.length = 0;
+
+    // Parse 10-step CLI chain (> 8-step run limit, <= 24-step chain limit) mixing semantic menu cascade, sleep, and pixel clicks
+    const chainArgs = parseRunArguments(
+      describeCommand('chain').inputSchema,
+      [
+        '--hwnd', '77', '--observation-id', first.metadata.observation_id, '--reason', 'Export PNG via cascading menu',
+        '--step', 'click', '--name', 'File', '--role', 'MenuItem',
+        '--step', 'sleep', '--ms', '20',
+        '--step', 'click', '--name', 'Export', '--role', 'MenuItem',
+        '--step', 'sleep', '--ms', '20',
+        '--step', 'click', '--name', 'PNG Image', '--role', 'MenuItem',
+        '--step', 'move', '--x', '150', '--y', '200',
+        '--step', 'click', '--x', '240', '--y', '265',
+        '--step', 'set_value', '--name', 'File name', '--role', 'Edit', '--text', 'diagram.png',
+        '--step', 'key', '--keys', 'tab',
+        '--step', 'click', '--x', '300', '--y', '320'
+      ],
+      describeCommand,
+      {maxSteps: MAX_CHAIN_STEPS}
+    );
+    assert.equal(chainArgs.steps.length, 10);
+
+    const out = await call(runtime, 'computer_chain', chainArgs);
+    assert.equal(out.batch.completed.length, 10);
+    assert.equal(out.batch.mode, 'chain');
+    assert.equal(out.batch.skipped, 0);
+    assert.ok(out.image?.data, 'final step returns screenshot');
+
+    const screenshots = calls.filter(c => c.op === 'screenshot');
+    assert.equal(screenshots.length, 1, 'intermediate steps skip screenshot encoding while preserving coordinate geometry');
+    assert.equal(calls.filter(c => c.op === 'list_apps').length, 0, 'fast window identity avoids full-desktop list_apps walks');
+  } finally {
+    fs.rmSync(runtime.guardFile, {force: true});
+  }
+});
+
+test('computer_chain detects window movement on carried geometry while single-step text frames still reject unseen pixels', async () => {
+  const {runtime, setRect} = makeMockRuntime({permanentTakeover: true});
+  try {
+    await runtime.ready();
+    // 1. Outside chain, text-only snapshot still strictly rejects unseen pixel clicks
+    const textOnly = await call(runtime, 'computer_snapshot', {hwnd: 77, with_image: false, reason: 'Tree only'});
+    await assert.rejects(
+      call(runtime, 'computer_click', {hwnd: 77, observation_id: textOnly.metadata.observation_id, x: 50, y: 50, risk: 'routine', reason: 'Unseen pixel'}),
+      err => err.code === 'no_image'
+    );
+
+    // 2. Inside chain, if the window moves mid-chain, carried geometry refuses with window_moved instead of clicking wrong coordinates
+    const withImage = await call(runtime, 'computer_snapshot', {hwnd: 77, with_image: true, reason: 'Framed'});
+    setRect([250, 200, 1000, 700]); // simulate window moving before step 1
+    const movedResult = await call(runtime, 'computer_chain', {
+      hwnd: 77,
+      observation_id: withImage.metadata.observation_id,
+      reason: 'Click moved window',
+      steps: [
+        {kind: 'click', x: 50, y: 50},
+        {kind: 'click', x: 80, y: 80}
+      ]
+    });
+    assert.equal(movedResult.ok, false);
+    assert.equal(movedResult.error.code, 'window_moved');
+    assert.equal(movedResult.failed_index, 0);
+    assert.equal(movedResult.skipped, 1);
+  } finally {
+    fs.rmSync(runtime.guardFile, {force: true});
+  }
+});
+
+test('one-time permanent takeover eliminates repeated prompts, renews active sessions, and revokes cleanly', async () => {
+  const dir = testDirectory('takeover-policy');
+  fs.mkdirSync(dir, {recursive: true});
+  const policyPath = path.join(dir, 'desktop-policy.json');
+  fs.writeFileSync(policyPath, JSON.stringify({permission_mode: 'takeover', data_dir: dir, idle_policy: 'release'}));
+  assert.equal(loadDeployment(policyPath).permission_mode, 'takeover');
+
+  const {runtime, guardian, prompts} = makeMockRuntime({permissionMode: 'takeover', permanentTakeover: false});
+  try {
+    const ready1 = await runtime.ready();
+    assert.equal(guardian.permanentTakeover, false);
+
+    // Human clicks "Takeover" once on the very first app prompt
+    guardian.clickTakeoverOnNextPrompt = true;
+    const obs1 = await call(runtime, 'computer_snapshot', {hwnd: 77, with_image: true, reason: 'First look'});
+    assert.equal(guardian.permanentTakeover, true, 'clicking Takeover enables permanent takeover');
+    assert.equal(prompts.length, 1);
+
+    // Sensitive action (risk: sensitive) now auto-approves via Guardian without popping another human dialog
+    const act1 = await call(runtime, 'computer_key', {
+      hwnd: 77,
+      observation_id: obs1.metadata.observation_id,
+      keys: 'ctrl+s',
+      risk: 'sensitive',
+      reason: 'Save project'
+    });
+    assert.equal(act1.input_completed, true);
+
+    // Simulate approaching 10-minute session expiry & low action budget: Runtime auto-renews seamlessly
+    runtime.deadline = Date.now() + 30_000;
+    runtime.remaining = 3;
+    const act2 = await call(runtime, 'computer_key', {
+      hwnd: 77,
+      observation_id: act1.metadata.observation_id,
+      keys: 'enter',
+      risk: 'sensitive',
+      reason: 'Confirm save'
+    });
+    assert.equal(act2.input_completed, true);
+    assert.ok(runtime.remaining > 100, 'action budget auto-renewed under permanent takeover');
+    assert.ok(runtime.deadline > Date.now() + 300_000, 'session deadline auto-renewed under permanent takeover');
+
+    // Follow-up ready() without session_handle automatically preserves session_handle when permanent takeover is active
+    await call(runtime, 'computer_end', {});
+    const ready2 = await runtime.ready();
+    assert.equal(ready2.session_handle, ready1.session_handle);
+
+    // CLI takeover status & disable work cleanly
+    const statusOn = await call(runtime, 'computer_takeover', parseArguments(describeCommand('takeover').inputSchema, ['--mode', 'status']));
+    assert.equal(statusOn.permanent_takeover, true);
+    assert.equal(statusOn.auto_approve_active, true);
+
+    const disabled = await call(runtime, 'computer_takeover', {mode: 'disable'});
+    assert.equal(disabled.permanent_takeover, false);
+    assert.equal(guardian.permanentTakeover, false);
+  } finally {
+    fs.rmSync(runtime.guardFile, {force: true});
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+});

@@ -102,10 +102,10 @@ is doing right now.
   <img src="docs/media/access-card.png" width="420" alt="An access card asking to allow Antigravity to use Notepad with full control until a new conversation starts, with Allow and Deny.">
 </p>
 
-Nothing runs without your OK: through Antigravity's own approvals with the
-one-line install, or with this card in [standalone mode](docs/INSTALLATION.md#permission-policy),
-where saving, pasting and deleting ask again. Terminals and code editors are
-always click-only, so it can't type commands into them.
+Nothing runs without your OK: approve once with **Takeover** on any card (or in
+the bar's Settings menu) to let it work continuously without asking again after
+every thought, or keep per-action prompts in [standalone mode](docs/INSTALLATION.md#permission-policy).
+Terminals and code editors stay click-only, so it can't type commands into them.
 
 ## One key stops computer use
 
@@ -119,8 +119,9 @@ always left to you.
 
 ## Long desktop automation jobs in one command
 
-`plan` sends many steps at once, so the model doesn't have to think between
-every click. A 30-turn task drops to about 9.
+`chain` runs menu cascades, dropdowns and shortcuts in one fast burst before the
+model pauses to think, and `plan` sends long scripted jobs at once. Clicks lock
+onto exact target coordinates even if your hand nudges the mouse.
 
 The portrait at the top took one prompt. Gemini 4 Hydrogen ran a single `plan` of 2,832 steps that pick 40 exact colours in
 Paint's colour editor and paint each one as long back-and-forth rows. It ran
