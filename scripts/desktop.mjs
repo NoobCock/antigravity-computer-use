@@ -41,7 +41,7 @@ export function describeCommand(name){
   const properties=tool.inputSchema.properties||{};
   if(normalized==='ready')return {
     command:'ready',description:tool.description+' Use --apps to list open windows, or --launch APP to launch and observe a known app in this call.',
-    usage:'ready [--session-handle HANDLE] [--apps | --launch APP [--reason TEXT]]',
+    usage:'ready [--session-handle HANDLE] [--apps | --launch APP [--reason TEXT]] [--item "status:title" ...] [--thought TEXT]',
     inputSchema:{...tool.inputSchema,properties:{...properties,apps:{type:'boolean'},launch:{type:'string',minLength:1},reason:{type:'string'}}}
   };
   const cliAliases=[];
@@ -169,8 +169,9 @@ async function printStartup(session,status,options,permissionMode){
   // Keep the follow-up outside service discovery retries. A lost reply may
   // mean that the application already launched.
   const result=await request(session,options.command,options.input,100000,permissionMode).catch(recordedFailureReply);
-  const {task_token,session_handle,task_started,update_notice}=ready;
-  printReply({ready:true,task_token,session_handle,task_started,update_notice,...result});
+  const {task_token,session_handle,task_started,update_notice,hud_tasks_summary,hud_checklist_missing,hud_hint}=ready;
+  const hudMeta=result.hud_tasks_summary?{}:hud_tasks_summary?{hud_tasks_summary}:(hud_checklist_missing?{hud_checklist_missing,hud_hint}:{});
+  printReply({ready:true,task_token,session_handle,task_started,update_notice,...hudMeta,...result});
   if(!result.ok)process.exitCode=1;
 }
 

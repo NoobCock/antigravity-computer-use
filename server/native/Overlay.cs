@@ -1686,6 +1686,11 @@ namespace Axon
                     _act = act.Trim();
                     if (_act.Length > 0) { _actUntil = DateTime.UtcNow.AddMilliseconds(1800); _wantAct = true; _swappedAt = DateTime.UtcNow; }
                 }
+                if (_thought.Length > 0 || _act.Length > 0)
+                {
+                    _active = true;
+                    if (!_tick.Enabled) _tick.Start();
+                }
                 Sync(true);
             }
 
@@ -1717,6 +1722,9 @@ namespace Axon
             void Step()
             {
                 if (!_active) return;
+                bool cursorLive = _cursor != null && _cursor.Visible;
+                int wantMs = cursorLive ? 220 : 32;
+                if (_tick.Interval != wantMs) _tick.Interval = wantMs;
                 DateTime now = DateTime.UtcNow;
                 bool hasAct = _act.Length > 0 && now < _actUntil;
                 if (!hasAct && _act.Length > 0) _act = "";
@@ -1725,7 +1733,7 @@ namespace Axon
                     _wantAct = !_wantAct;
                     _swappedAt = now;
                 }
-                Sync(false);
+                Sync(!cursorLive);
             }
 
             void Sync(bool forceSnap)

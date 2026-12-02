@@ -535,3 +535,80 @@ test('idle guard protects active user before grabbing mouse, coalesces consecuti
     fs.rmSync(runtime.guardFile, {force: true});
   }
 });
+
+test('inline --item/--thought on ready, focus, snapshot, click, chain and unstarted guardian sync HUD checklist reliably', async () => {
+  const {runtime, guardian} = makeMockRuntime({permanentTakeover: true});
+  let started = false;
+  const delivered = [];
+  guardian.capabilities = {}; // simulate unstarted passive sidecar guardian
+  guardian.start = async () => {
+    started = true;
+    guardian.capabilities = {clear_stop: true, pause_resume: true, idle_guard: true, task_hud: true};
+  };
+  const origReq = guardian.request.bind(guardian);
+  guardian.request = async msg => {
+    await guardian.start();
+    if (msg.op === 'tasks') {
+      delivered.push(msg);
+      return {allowed: true, count: msg.steps?.length ?? 0, thought: msg.thought ?? '', state: guardian.state};
+    }
+    return origReq(msg);
+  };
+
+  try {
+    // 1. Calling tasks BEFORE ready on an unstarted passive sidecar starts guardian and delivers steps
+    const pre = await call(runtime, 'computer_tasks', {
+      item: ['in_progress:Pre-warm step'],
+      thought: 'Warming up HUD'
+    });
+    assert.equal(started, true);
+    assert.equal(pre.count, 1);
+    assert.equal(delivered.length, 1);
+    await call(runtime, 'computer_tasks', {clear: true});
+
+    // 2. ready WITHOUT --item warns hud_checklist_missing: true
+    const bareReady = await call(runtime, 'computer_ready', {});
+    assert.equal(bareReady.ready, true);
+    assert.equal(bareReady.hud_checklist_missing, true);
+    assert.match(bareReady.hud_hint, /--item/);
+    await call(runtime, 'computer_end', {});
+
+    // 3. ready WITH CLI-parsed --item + --thought populates checklist immediately on turn 1
+    const readyCli = parseArguments(describeCommand('ready').inputSchema, [
+      '--apps',
+      '--item', 'in_progress:Focus target window',
+      '--item', 'pending:Export PNG via menu',
+      '--thought', 'Starting task and locating window'
+    ]);
+    const {apps: _apps, ...readyInput} = readyCli;
+    const r2 = await call(runtime, 'computer_ready', readyInput);
+    assert.equal(r2.ready, true);
+    assert.equal(r2.hud_checklist_missing, undefined);
+    assert.equal(r2.hud_tasks_summary, '0/2 done · in_progress: Focus target window');
+
+    // 4. Inline --item + --thought on focus and click advance checklist without extra turns
+    const fOut = await call(runtime, 'computer_focus', parseArguments(describeCommand('focus').inputSchema, [
+      '--hwnd', '77',
+      '--reason', 'Activate CanvasDraw',
+      '--item', 'done:Focus target window',
+      '--item', 'in_progress:Export PNG via menu',
+      '--thought', 'Window focused; opening File -> Export next'
+    ]));
+    assert.equal(fOut.hud_tasks_summary, '1/2 done · in_progress: Export PNG via menu');
+
+    const cOut = await call(runtime, 'computer_click', parseArguments(describeCommand('click').inputSchema, [
+      '--hwnd', '77',
+      '--observation-id', fOut.metadata.observation_id,
+      '--index', '3',
+      '--risk', 'routine',
+      '--reason', 'Export PNG',
+      '--item', 'done:Focus target window',
+      '--item', 'done:Export PNG via menu',
+      '--thought', 'PNG exported cleanly'
+    ]));
+    assert.equal(cOut.hud_tasks_summary, '2/2 done');
+    assert.equal(delivered.at(-1)?.steps?.filter(s => s.status === 'done').length, 2);
+  } finally {
+    fs.rmSync(runtime.guardFile, {force: true});
+  }
+});

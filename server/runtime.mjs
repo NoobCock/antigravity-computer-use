@@ -330,7 +330,13 @@ export class Runtime {
     }
     if(this.state==='stopped'&&this.lastControlReason==='guardian_stop_unconfirmed')fail('guardian_stop_unconfirmed','Native Stop delivery is unconfirmed. Inspect diagnostics and input cleanup before showing controls; do not replay.');
     if(this.state==='stopped'&&persistenceFailure(this.lastControlReason))fail(this.lastControlReason,'Control storage failed. Inspect private storage before showing controls.');
-    const result=await this.guardian.request({op:'show_controls'});if(result.controls_visible===true)this.recoveryFailure=null;return result;
+    const result=await this.guardian.request({op:'show_controls'});if(result.controls_visible===true)this.recoveryFailure=null;
+    if(result.controls_visible===true&&(this.currentTasks?.length||this.latestThought)){
+      const sync={op:'tasks',...(this.currentTasks?.length?{steps:this.currentTasks}:{}),...(this.latestThought?{thought:this.latestThought}:{}),...Runtime.prototype.hostLabel.call(this)};
+      if(this.guardian?.capabilities?.task_hud===true)await this.guardian.request(sync).catch(()=>{});
+      else this.guardian?.send?.(sync);
+    }
+    return result;
   }
   // App approvals last for the agent's conversation: ready returns a
   // session_handle that later ready calls present. A new conversation (no or
@@ -375,10 +381,35 @@ export class Runtime {
     const hasSteps=Array.isArray(steps)||Array.isArray(item);
     if(hasSteps)this.currentTasks=normalizeTaskSteps(steps,item);
     if(typeof thought==='string')this.latestThought=thought.trim().slice(0,220);
+    if((hasSteps||typeof thought==='string')&&typeof this.guardian?.start==='function')await this.guardian.start();
     const msg={op:'tasks',...(hasSteps?{steps:this.currentTasks}:{}),...(typeof thought==='string'?{thought:this.latestThought}:{}),...Runtime.prototype.hostLabel.call(this)};
     if(this.guardian?.capabilities?.task_hud===true)await this.guardian.request(msg);
     else this.guardian?.send?.(msg);
     return {updated:true,count:this.currentTasks.length,steps:this.currentTasks,thought:this.latestThought,state:this.state};
+  }
+  async applyHudArgs(args,{push=true}={}){
+    if(!args||typeof args!=='object')return false;
+    const hasSteps=Array.isArray(args.tasks)||Array.isArray(args.item);
+    const hasThought=typeof args.thought==='string'&&args.thought.trim().length>0;
+    if(!hasSteps&&!hasThought)return false;
+    this.currentTasks??=[];this.latestThought??='';
+    if(hasSteps)this.currentTasks=normalizeTaskSteps(args.tasks,args.item);
+    if(hasThought)this.latestThought=args.thought.trim().slice(0,220);
+    if(push&&this.guardian){
+      const msg={op:'tasks',...(hasSteps?{steps:this.currentTasks}:{}),...(hasThought?{thought:this.latestThought}:{}),...Runtime.prototype.hostLabel.call(this)};
+      if(this.guardian.capabilities?.task_hud===true)await this.guardian.request(msg).catch(()=>{});
+      else this.guardian.send?.(msg);
+    }
+    return true;
+  }
+  hudStatusFields(){
+    if(this.taskOpen!==true||this.state==='stopped')return {};
+    const list=this.currentTasks||[];
+    if(!list.length)return {hud_checklist_missing:true,hud_hint:"Top widget task checklist is empty. Pass repeatable --item 'in_progress:...' --item 'pending:...' and --thought '...' on your next command (or run tasks) so the HUD shows your live plan and progress."};
+    let done=0,cur=null;
+    for(const it of list){if(it.status==='done'||it.status==='skipped')done++;else if(!cur&&it.status==='in_progress')cur=it;}
+    if(!cur)cur=list.find(it=>it.status==='pending'||it.status==='failed')||null;
+    return {hud_tasks_summary:`${done}/${list.length} done`+(cur?` · ${cur.status}: ${cur.title}`:'')};
   }
   bindSession(handle){
     const sessions=(this.conversationGrants??=new Map());const seen=(this.conversationSeen??=new Map());
@@ -419,7 +450,8 @@ export class Runtime {
     try{const reply=await this.driver.call('caller_gate_redeem',{nonce});const r=reply?.result??reply;this.callerHost=r?.resolved===true?resolveCallerHost(r.chain):null;}catch{this.callerHost=null;}
     return this.callerHost;
   }
-  async ready({session_handle}={}){
+  async ready(readyArgs={}){
+    const {session_handle}=readyArgs;
     Runtime.prototype.bindSession.call(this,session_handle);
     // A human stopped the last task moments ago: report and wait for them.
     const hold=Runtime.prototype.humanStopHold.call(this);
@@ -481,7 +513,10 @@ export class Runtime {
       if(this.state==='stopped'&&persistenceFailure(this.lastControlReason))return {...this.status(),ready:false,controls_visible:controls.controls_visible??null,next_action:'inspect_stop_persistence_without_restart',replay_allowed:false,error:{code:this.lastControlReason,message:'Control is stopped because native control storage failed. Inspect private storage; do not restart or send input.'}};
       const visible=controls.controls_visible===true;
       if(!visible)throw Object.assign(Error('Local controls did not report a visible bar.'),{code:'guardian_controls_not_visible'});
-      return {...this.status(),session_handle:this.sessionHandle,task_started:taskStarted,update_notice:updateNotice(dataDir()),ready:visible&&this.state!=='stopped'&&this.state!=='paused'&&!this.recoveredTask,controls_visible:visible,desktop_context:controls.desktop_context,...(['native_liquid_glass','visual_effect_fallback'].includes(controls.material_backend)?{visual_material:controls.material_backend}:{}),guardian_running:!!this.guardian.proc,guardian_exit:this.guardian.lastExit??null,
+      await Runtime.prototype.applyHudArgs.call(this,readyArgs);
+      const isReady=visible&&this.state!=='stopped'&&this.state!=='paused'&&!this.recoveredTask;
+      return {...this.status(),session_handle:this.sessionHandle,task_started:taskStarted,update_notice:updateNotice(dataDir()),ready:isReady,controls_visible:visible,desktop_context:controls.desktop_context,...(['native_liquid_glass','visual_effect_fallback'].includes(controls.material_backend)?{visual_material:controls.material_backend}:{}),guardian_running:!!this.guardian.proc,guardian_exit:this.guardian.lastExit??null,
+        ...(isReady?Runtime.prototype.hudStatusFields.call(this):{}),
         ...(this.state==='stopped'&&!(this.lastControlReason==='input_cleanup_failed'||this.driver?.inputMayBeHeld===true)?{replay_allowed:false,error:{code:'native_latch_still_enforced',message:'These native controls still hold Stop after a restart. Update the installation; this build needs the native change described in CLAUDE-STYLE-CONTROL.md. No input was sent.'}}:{}),
         next_action:this.state==='stopped'?(this.lastControlReason==='input_cleanup_failed'||this.driver?.inputMayBeHeld===true?'inspect_input_cleanup':'native_update_required'):this.state==='paused'?'ask_human_before_resume':this.recoveredTask?'inspect_recovered_task':'discover_or_launch'};
     }catch(error){
@@ -677,11 +712,7 @@ export class Runtime {
   }
   async observe(args){
     const w=await this.grant(Number(args.hwnd),args.reason,{observationOnly:true});this.check();
-    if(typeof args.thought==='string'||Array.isArray(args.tasks)){
-      if(Array.isArray(args.tasks))this.currentTasks=normalizeTaskSteps(args.tasks);
-      if(typeof args.thought==='string'&&args.thought.trim())this.latestThought=args.thought.trim().slice(0,220);
-      this.guardian.send({op:'tasks',...(Array.isArray(args.tasks)?{steps:this.currentTasks}:{}),...(typeof args.thought==='string'?{thought:this.latestThought}:{}),...Runtime.prototype.hostLabel.call(this)});
-    }
+    await Runtime.prototype.applyHudArgs.call(this,args);
     const generation=this.generation;
     const workerEpoch=this.driver.epoch;
     if(args.settle_ms){
@@ -772,10 +803,11 @@ export class Runtime {
     for(const [id,frame] of this.frames){const age=Date.now()-frame.at,monoAge=Object.hasOwn(frame,'atMono')?performance.now()-frame.atMono:null;if(!Number.isFinite(frame.at)||!Number.isFinite(age)||age<0||age>contract.frame_ms||(monoAge!==null&&(!Number.isFinite(frame.atMono)||!Number.isFinite(monoAge)||monoAge<0||monoAge>contract.frame_ms))||frame.workerEpoch!==workerEpoch)this.frames.delete(id);}
     while(this.frames.size>=16)this.frames.delete(this.frames.keys().next().value);
     this.frames.set(response.observation_id,{at:response.at,atMono:capturedMono,hwnd:response.hwnd,key:appKey(w),snapshot:tree.snapshot_id,image:image||carriedImage,workerEpoch,elements:tree.nodes,viewTree:comparableView(rendered),viewIncomplete:treeIncomplete,viewQuery:args.query,viewMaxNodes:args.max_nodes});
-    return {metadata:response,image};
+    return {metadata:response,image,...Runtime.prototype.hudStatusFields.call(this)};
   }
   async sleep(args){
     const w=await this.grant(Number(args.hwnd),args.reason,{observationOnly:true});this.check();
+    await Runtime.prototype.applyHudArgs.call(this,args);
     const generation=this.generation;
     let seedImage=args.carry_image;
     if(args.observation_id){
@@ -813,11 +845,11 @@ export class Runtime {
       if(op==='fit_window'||op==='resize_window')this.frames.clear();
     }
     const generation=this.generation;
-    if(Array.isArray(args.tasks))this.currentTasks=normalizeTaskSteps(args.tasks);
-    if(typeof args.thought==='string'&&args.thought.trim())this.latestThought=args.thought.trim().slice(0,220);
+    const hasInlineTasks=Array.isArray(args.tasks)||Array.isArray(args.item);
+    await Runtime.prototype.applyHudArgs.call(this,args,{push:hasInlineTasks});
     const payload={...args,...this.stamp(),mode:'take',__risk:args.risk==='routine'?'routine':'sensitive'};
     let hudRegion,priorImage;
-    delete payload.risk;delete payload.reason;delete payload.observation_id;delete payload.observe;delete payload.thought;delete payload.tasks;
+    delete payload.risk;delete payload.reason;delete payload.observation_id;delete payload.observe;delete payload.thought;delete payload.tasks;delete payload.item;
     if(w){
       payload.hwnd=Number(w.hwnd);payload.__pid=w.pid;payload.__started=w.started;
       if(!['focus','fit_window','resize_window','close_window'].includes(op)){
@@ -916,7 +948,7 @@ export class Runtime {
       // The target window rides along for the control bar and a per-window
       // glow; native accepts it only for an approved app.
       const thoughtNote=(typeof args.thought==='string'&&args.thought.trim()?args.thought.trim():(this.latestThought||String(args.reason||'').trim())).slice(0,220);
-      this.guardian.send({op:'activity',action:op,...(w?{hwnd:Number(w.hwnd)}:{}),...(thoughtNote?{thought:thoughtNote}:{}),...(preview?.label?{label:String(preview.label).slice(0,80)}:{}),...(Array.isArray(args.tasks)?{steps:this.currentTasks}:{}),...Runtime.prototype.glowTarget.call(this,w),...Runtime.prototype.hostLabel.call(this)});
+      this.guardian.send({op:'activity',action:op,...(w?{hwnd:Number(w.hwnd)}:{}),...(thoughtNote?{thought:thoughtNote}:{}),...(preview?.label?{label:String(preview.label).slice(0,80)}:{}),...(hasInlineTasks?{steps:this.currentTasks}:{}),...Runtime.prototype.glowTarget.call(this,w),...Runtime.prototype.hostLabel.call(this)});
       const result=(await this.driver.call(op,payload,actionDeadline(op,payload))).result;
       // Where the action landed, in screen pixels, so the glow's bright part
       // can ease towards it even when the real pointer did not move.
@@ -928,11 +960,11 @@ export class Runtime {
     try {
       this.check();
       if(generation!==this.generation)fail('control_changed','Control changed during execution. Inspect the result; do not replay this action.');
-      if(op==='close_window')return {result,input_completed:true,verification_required:true,refresh_apps:true};
+      if(op==='close_window')return {result,input_completed:true,verification_required:true,refresh_apps:true,...Runtime.prototype.hudStatusFields.call(this)};
       const defaultSettle=op==='move'?0:(this.chainingDepth>0?35:180);
-      return {result,input_completed:true,verification_required:true,...(w?await observeAfterInput(this,{hwnd:w.hwnd,settle_ms:defaultSettle,...args.observe,...(this.chainingDepth>0&&priorImage?{carry_image:priorImage}:{})}):{})};
+      return {result,input_completed:true,verification_required:true,...Runtime.prototype.hudStatusFields.call(this),...(w?await observeAfterInput(this,{hwnd:w.hwnd,settle_ms:defaultSettle,...args.observe,...(this.chainingDepth>0&&priorImage?{carry_image:priorImage}:{})}):{})};
     }
-    catch(error){return {result,input_completed:true,verification_required:true,observe_before_continuing:true,verification_error:{code:error.code||'observation_failed',message:error.message,...(error.hint?{hint:error.hint}:{})}};}
+    catch(error){return {result,input_completed:true,verification_required:true,observe_before_continuing:true,...Runtime.prototype.hudStatusFields.call(this),verification_error:{code:error.code||'observation_failed',message:error.message,...(error.hint?{hint:error.hint}:{})}};}
   }
   // A short series of window pictures for judging motion (#56). It reuses the
   // observation grant and capture guard, sends no input and keeps no frame.
@@ -958,6 +990,7 @@ export class Runtime {
     return {hwnd:handle,app:w.path,interval_ms:interval,frames:frames.length,images:frames};
   }
   async wait(args){
+    await Runtime.prototype.applyHudArgs.call(this,args);
     const started=performance.now(),budget=Math.min(Math.max(args.timeout_ms||15000,100),30000),until=started+budget,generation=this.generation;let latest,observations=0,workerEpoch;
     const observe=async options=>{
       observations++;let result;try{result=await this.observe(options);}catch(error){throw attachWaitMetrics(error,started,budget,observations);}const currentEpoch=this.driver?.epoch;
@@ -1034,6 +1067,7 @@ export class Runtime {
     return finish({matched:false,timed_out:true,...final});
   }
   async waitChange(args){
+    await Runtime.prototype.applyHudArgs.call(this,args);
     const started=performance.now(),budget=Math.min(Math.max(args.timeout_ms||15000,100),30000);let observations=0;
     const finish=result=>({...result,wait_metrics:{elapsed_ms:Math.round(performance.now()-started),observations,polling_budget_ms:budget}});
     this.check();
@@ -1141,6 +1175,7 @@ export class Runtime {
     // Validate the execution desktop before showing controls or launching apps.
     await this.driver.start();
     await this.guardian.start();
+    await Runtime.prototype.applyHudArgs.call(this,args);
     if(this.state==='stopped'||this.state==='paused')this.check();
     if(!this.token){this.sessionExpired=false;this.token=randomUUID();this.deadline=Date.now()+contract.session_ms;this.remaining=contract.action_budget;}
     const activationGeneration=this.generation;
@@ -1160,7 +1195,7 @@ export class Runtime {
       Runtime.prototype.recordDispatch.call(this);this.remaining--;
       return (await this.driver.call('launch',{...payload,__permit:a.permit})).result;
     });
-    if(!args.observe)return result;
+    if(!args.observe)return {...result,...Runtime.prototype.hudStatusFields.call(this)};
     // Launch already happened. An unavailable/ambiguous window is never an
     // invitation to launch a duplicate. Observe still performs its normal app
     // identity grant and native capture checks; this is only discovery sugar.

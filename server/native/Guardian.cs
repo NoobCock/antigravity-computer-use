@@ -1825,7 +1825,7 @@ namespace Axon {
                 else SyncAttachments();
                 Emit(new {id=id,allowed=true}); return;
             }
-            if (op == "capture_end") { captureHidden=false;captureReturn=true;SyncVisibility();captureReturn=false;return; }
+            if (op == "capture_end") { captureHidden=false;captureReturn=true;SyncVisibility();captureReturn=false;if(state=="active")Overlay.MarkActive();return; }
             if (op == "pause") {
                 bool ok = PauseControl("request");
                 Emit(new { id=id, allowed=ok, state=state, error=ok?null:(state=="stopped"?"cannot_pause_stopped":"not_active") });
@@ -1886,7 +1886,7 @@ namespace Axon {
                     expiry.Dispose();
                     activePrompt = null;
                 }
-                prompting = false; takeover.Reset(Presence.Capture()); RefreshHud();
+                prompting = false; takeover.Reset(Presence.Capture()); RefreshHud(); SyncAttachments();
                 if (state == "stopped") enableAllowed = false;
                 if (enableAllowed) SetPermanentTakeover(true);
                 Emit(new { id=id, allowed=enableAllowed, permanent_takeover=permanentTakeover, idle_guard_seconds=idleGuardSeconds, host_managed=hostManaged, auto_approve_active=hostManaged || permanentTakeover, state=state, decision=enableAllowed ? "takeover-enabled" : (state == "stopped" ? "stopped" : (enableTimedOut ? "timeout" : "denied")) });
@@ -1938,7 +1938,7 @@ namespace Axon {
                 expiry.Dispose();
                 activePrompt=null;
             }
-            prompting=false; takeover.Reset(Presence.Capture());
+            prompting=false; takeover.Reset(Presence.Capture()); RefreshHud(); SyncAttachments();
             if(allowed && choseTakeover && state != "stopped") SetPermanentTakeover(true);
             }
             if (state == "stopped") allowed=false;
@@ -2089,7 +2089,7 @@ namespace Axon {
                 taskPanel.SetItems(taskItems,visualScale);
             }
             if(taskPanel!=null&&!taskPanel.IsDisposed) {
-                if(!canShow||state=="stopped")taskPanel.HideForCapture();
+                if(!canShow||prompting||state=="stopped")taskPanel.HideForCapture();
                 else { taskPanel.RestoreAfterCapture(); taskPanel.Place(Left,Top,Bottom,low,gap,gh>0?gh+gap:0,visualScale); }
             }
         }
@@ -2117,6 +2117,7 @@ namespace Axon {
                 for(int i=0;i<src.Count;i++){DesktopVisuals.TaskItem c=new DesktopVisuals.TaskItem();c.Title=src[i].Title;c.Status=src[i].Status;list.Add(c);}
                 float next=DesktopVisuals.TaskPanelHeight(list.Count);
                 if(Math.Abs(next-dstH)>.5f) {
+                    if(!Visible&&curH<2f&&DesktopVisuals.MotionEnabled)curH=12f;
                     fromH=curH;dstH=next;animAt=DateTime.UtcNow;
                     if(!DesktopVisuals.MotionEnabled){curH=dstH;}else anim.Start();
                 }
