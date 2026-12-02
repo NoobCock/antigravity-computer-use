@@ -429,6 +429,130 @@ namespace Axon {
             g.Restore(saved);
             g.DrawImage(bodyPicture,new RectangleF(bx,bandTop,bw,bandH),new RectangleF(split*k,top*k,(buttonsTo-split)*k,(bottom-top)*k),GraphicsUnit.Pixel);
         }
+        internal sealed class TaskItem {
+            internal string Title="",Status="pending";
+        }
+        internal const int MaxVisibleTasks=6,GuardBarHeight=52;
+        internal static Rectangle GuardPauseRect {get {return new Rectangle(282,9,70,34);}}
+        internal static Rectangle GuardAllowRect {get {return new Rectangle(358,9,70,34);}}
+        internal static float TaskPanelHeight(int count) {
+            int n=Math.Min(MaxVisibleTasks,count);
+            return n<=0?0f:26f+n*26f+6f;
+        }
+        static void TaskGlyph(Graphics g,string st,float x,float y,Color c) {
+            using(Pen p=new Pen(c,1.5f)) {
+                p.StartCap=p.EndCap=LineCap.Round;p.LineJoin=LineJoin.Round;
+                if(st=="done") {
+                    g.DrawLines(p,new PointF[]{new PointF(x+2.5f,y+8.2f),new PointF(x+6.2f,y+11.8f),new PointF(x+13.2f,y+4.2f)});
+                } else if(st=="in_progress") {
+                    g.DrawLines(p,new PointF[]{new PointF(x+4.5f,y+3.8f),new PointF(x+10.8f,y+8f),new PointF(x+4.5f,y+12.2f)});
+                    g.DrawLine(p,x+11.5f,y+12.2f,x+14f,y+12.2f);
+                } else if(st=="failed") {
+                    g.DrawLine(p,x+4f,y+4f,x+12f,y+12f);g.DrawLine(p,x+12f,y+4f,x+4f,y+12f);
+                } else {
+                    using(GraphicsPath box=Overlay.RoundRect(new RectangleF(x+3.5f,y+3.5f,9f,9f),2.2f))g.DrawPath(p,box);
+                }
+            }
+        }
+        internal static void TaskPanel(Graphics g,System.Collections.Generic.List<TaskItem> items,float h,bool contrast) {
+            if(h<4f||items==null||items.Count==0)return;
+            g.SmoothingMode=SmoothingMode.AntiAlias;g.PixelOffsetMode=PixelOffsetMode.HighQuality;g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            Color bg=contrast?SystemColors.Window:InkSurface,fg=contrast?SystemColors.WindowText:PaperText,sub=contrast?SystemColors.WindowText:Mist,dim=contrast?SystemColors.WindowText:Rest;
+            RectangleF box=new RectangleF(0,0,HudWidth,h);
+            var clip=g.Save();
+            using(GraphicsPath shape=Overlay.RoundRect(box,14f)) {
+                g.SetClip(shape); // scissor test before raster, classic 64k intro discipline
+                using(SolidBrush fill=new SolidBrush(bg))g.FillPath(fill,shape);
+            }
+            int done=0,focusIdx=-1;
+            for(int i=0;i<items.Count;i++) {
+                if(items[i].Status=="done")done++;
+                if(focusIdx<0&&items[i].Status=="in_progress")focusIdx=i;
+            }
+            if(focusIdx<0)for(int i=0;i<items.Count;i++)if(items[i].Status!="done"&&items[i].Status!="skipped"){focusIdx=i;break;}
+            if(focusIdx<0)focusIdx=items.Count-1;
+            int vis=Math.Min(MaxVisibleTasks,items.Count);
+            int start=Math.Max(0,Math.Min(items.Count-vis,focusIdx-vis/2));
+            using(Font head=Face(11.5f,true))using(Font cnt=Face(11f,false))using(Font rowF=Face(12f,false))using(Font actF=Face(12f,true)) {
+                Text(g,"Tasks",head,sub,new RectangleF(14,4,160,18));
+                Text(g,done+"/"+items.Count,cnt,sub,new RectangleF(HudWidth-94,4,80,18),true);
+                using(Pen rule=new Pen(contrast?fg:Color.FromArgb(28,255,255,255),1))g.DrawLine(rule,12,24.5f,HudWidth-12,24.5f);
+                for(int r=0;r<vis;r++) {
+                    TaskItem it=items[start+r];
+                    float ry=26f+r*26f;
+                    bool cur=it.Status=="in_progress",ok=it.Status=="done",err=it.Status=="failed";
+                    Color ic=contrast?fg:ok?Mint:cur?Violet:err?Rose:dim;
+                    Color tc=contrast?fg:cur?fg:err?Rose:ok?sub:dim;
+                    TaskGlyph(g,it.Status,13f,ry+5f,ic);
+                    Text(g,it.Title,cur?actF:rowF,tc,new RectangleF(34,ry,HudWidth-48,26));
+                }
+            }
+            g.Restore(clip);
+            using(GraphicsPath edge=Overlay.RoundRect(new RectangleF(.5f,.5f,HudWidth-1,Math.Max(2f,h-1)),13.5f))
+            using(Pen border=new Pen(contrast?fg:Color.FromArgb(41,255,255,255),contrast?2:1))g.DrawPath(border,edge);
+        }
+        internal static void GuardBar(Graphics g,string detail,float h,int hover,int pressed,bool contrast) {
+            if(h<4f)return;
+            g.SmoothingMode=SmoothingMode.AntiAlias;g.PixelOffsetMode=PixelOffsetMode.HighQuality;g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            Color bg=contrast?SystemColors.Window:InkSurface,fg=contrast?SystemColors.WindowText:PaperText,sub=contrast?SystemColors.WindowText:Mist;
+            var clip=g.Save();
+            using(GraphicsPath shape=Overlay.RoundRect(new RectangleF(0,0,HudWidth,h),14f)) {
+                g.SetClip(shape);
+                using(SolidBrush fill=new SolidBrush(bg))g.FillPath(fill,shape);
+            }
+            using(Font f1=Face(12.5f,true))using(Font f2=Face(11.5f,false)) {
+                Text(g,"Active input · Allow takeover?",f1,contrast?fg:Amber,new RectangleF(14,7,GuardPauseRect.Left-22,18));
+                Text(g,String.IsNullOrEmpty(detail)?"Waiting for your confirmation":detail,f2,sub,new RectangleF(14,26,GuardPauseRect.Left-22,17));
+            }
+            GuardBtn(g,GuardPauseRect,"Pause",false,hover==1,pressed==1,contrast);
+            GuardBtn(g,GuardAllowRect,"Allow",true,hover==2,pressed==2,contrast);
+            g.Restore(clip);
+            using(GraphicsPath edge=Overlay.RoundRect(new RectangleF(.5f,.5f,HudWidth-1,Math.Max(2f,h-1)),13.5f))
+            using(Pen border=new Pen(contrast?fg:Color.FromArgb(46,255,255,255),contrast?2:1))g.DrawPath(border,edge);
+        }
+        static void GuardBtn(Graphics g,Rectangle r,string txt,bool filled,bool hov,bool down,bool contrast) {
+            RectangleF box=new RectangleF(r.X,r.Y,r.Width,r.Height);
+            var sv=g.Save();
+            if(down){float cx=box.X+box.Width/2,cy=box.Y+box.Height/2;g.TranslateTransform(cx,cy);g.ScaleTransform(PressScale,PressScale);g.TranslateTransform(-cx,-cy);}
+            Color ink=contrast?SystemColors.WindowText:PaperText,label;
+            using(GraphicsPath sh=Overlay.RoundRect(box,9f)) {
+                if(filled) {
+                    Color c=contrast?SystemColors.Highlight:down?Mix(Violet,InkSurface,.16f):hov?Mix(Violet,Color.White,.24f):Violet;
+                    using(SolidBrush b=new SolidBrush(c))g.FillPath(b,sh);
+                    label=contrast?SystemColors.HighlightText:InkSurface;
+                } else {
+                    if(!contrast&&(hov||down))using(SolidBrush b=new SolidBrush(Color.FromArgb(down?36:22,255,255,255)))g.FillPath(b,sh);
+                    RectangleF inn=box;inn.Inflate(-.5f,-.5f);
+                    using(GraphicsPath ln=Overlay.RoundRect(inn,8.5f))using(Pen p=new Pen(contrast?ink:Color.FromArgb(hov||down?140:96,255,255,255),1))g.DrawPath(p,ln);
+                    label=ink;
+                }
+            }
+            using(Font f=Face(12f,true)) {
+                float w=TextWidth(g,txt,f);
+                Text(g,txt,f,label,new RectangleF(box.X+(box.Width-w)/2,box.Y,w+2,box.Height));
+            }
+            g.Restore(sv);
+        }
+        internal static SizeF MeasurePointerTag(Graphics g,string text,bool isAct) {
+            using(Font f=Face(11.5f,false)) {
+                float lead=isAct?14f:0f;
+                float w=Math.Max(56f,Math.Min(336f,(float)Math.Ceiling(TextWidth(g,text??"",f))+22f+lead));
+                return new SizeF(w,26f);
+            }
+        }
+        internal static void PointerTag(Graphics g,string text,float w,float h,bool isAct,bool contrast) {
+            g.SmoothingMode=SmoothingMode.AntiAlias;g.PixelOffsetMode=PixelOffsetMode.HighQuality;g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            Color bg=contrast?SystemColors.Window:InkSurface,fg=contrast?SystemColors.WindowText:PaperText;
+            using(GraphicsPath body=Overlay.RoundRect(new RectangleF(0,0,w,h),h/2f))using(SolidBrush fill=new SolidBrush(bg))g.FillPath(fill,body);
+            using(GraphicsPath edge=Overlay.RoundRect(new RectangleF(.5f,.5f,w-1,h-1),(h-1)/2f))
+            using(Pen border=new Pen(contrast?fg:Color.FromArgb(46,255,255,255),contrast?2:1))g.DrawPath(border,edge);
+            float lx=11f;
+            if(isAct) {
+                using(Pen p=new Pen(contrast?fg:Violet,1.5f)){p.StartCap=p.EndCap=LineCap.Round;p.LineJoin=LineJoin.Round;g.DrawLines(p,new PointF[]{new PointF(10f,9f),new PointF(14.5f,13f),new PointF(10f,17f)});}
+                lx=21f;
+            }
+            using(Font f=Face(11.5f,false))Text(g,text??"",f,fg,new RectangleF(lx,0,w-lx-10f,h));
+        }
         // menu.tick: a tick slides its row's text over Normal, easing in and
         // out; instant with reduced motion.
         internal static float TickAt(double ms,float from,float to) {
@@ -772,6 +896,34 @@ namespace Axon {
                 var watch=System.Diagnostics.Stopwatch.StartNew();for(int i=0;i<60;i++)band.Compose(4+i*.033,600,880,1,.55f);double each=watch.Elapsed.TotalMilliseconds/60;
                 watch.Restart();for(int i=0;i<20;i++)wash.Compose(4+i,600,880,1,.55f);
                 Console.WriteLine("TIMING band "+each.ToString("0.00")+" ms over "+pixels+" px; wash "+(watch.Elapsed.TotalMilliseconds/20).ToString("0.00")+" ms");
+            }
+            {
+                var sampleTasks=new System.Collections.Generic.List<TaskItem>();
+                string[][] rows={
+                    new string[]{"done","Open Paint and inspect canvas"},
+                    new string[]{"in_progress","Select red brush, set stroke width"},
+                    new string[]{"pending","Draw circle and save to Desktop"}
+                };
+                for(int i=0;i<rows.Length;i++){TaskItem t=new TaskItem();t.Status=rows[i][0];t.Title=rows[i][1];sampleTasks.Add(t);}
+                float th=TaskPanelHeight(sampleTasks.Count);
+                using(Bitmap img=new Bitmap(HudWidth*2,(int)((th+GuardBarHeight+24)*2),PixelFormat.Format32bppArgb)) {
+                    using(Graphics g=Graphics.FromImage(img)) {
+                        g.Clear(Color.FromArgb(31,33,40));g.ScaleTransform(2,2);
+                        GuardBar(g,"Select red brush -> click palette",GuardBarHeight,2,0,false);
+                        g.TranslateTransform(0,GuardBarHeight+8);
+                        TaskPanel(g,sampleTasks,th,false);
+                    }
+                    img.Save(Path.Combine(directory,"task-and-guard.png"),ImageFormat.Png);
+                }
+                using(Bitmap tagImg=new Bitmap(700,80,PixelFormat.Format32bppArgb)) {
+                    using(Graphics g=Graphics.FromImage(tagImg)) {
+                        g.Clear(Color.FromArgb(31,33,40));g.ScaleTransform(2,2);
+                        SizeF sz=MeasurePointerTag(g,"Opened palette, clicking Red next",false);
+                        PointerTag(g,"Opened palette, clicking Red next",sz.Width,sz.Height,false,false);
+                    }
+                    if(tagImg.GetPixel(40,24).A<200)throw new Exception("Pointer tag surface did not render");
+                    tagImg.Save(Path.Combine(directory,"pointer-tag.png"),ImageFormat.Png);
+                }
             }
             Console.WriteLine("Visual renders and glow checks passed.");
         }

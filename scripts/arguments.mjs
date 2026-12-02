@@ -35,7 +35,8 @@ export function parseArguments(schema,words,{read=readText,defaultImage=false}={
   if(!type&&properties.observe?.properties?.[key]){nested=true;type=properties.observe.properties[key];}
   if(!type)bad('Unknown flag --'+flag+'. Run describe for this command.');
   if((nested&&seen.has('observe'))||(key==='observe'&&[...seen].some(k=>k.startsWith('observe.'))))bad('Use --observe JSON or observation flags, not both.');
-  const identity=(nested?'observe.':'')+key;if(seen.has(identity))bad('Duplicate argument '+identity+'.'+(properties[key]?.type==='array'?' Write an array once, as --'+flag+' X,Y or JSON such as --'+flag+" '[X,Y]'.":''));seen.add(identity);
+  const identity=(nested?'observe.':'')+key;const repeatable=key==='item'&&type.type==='array';
+  if(!repeatable&&seen.has(identity))bad('Duplicate argument '+identity+'.'+(properties[key]?.type==='array'?' Write an array once, as --'+flag+' X,Y or JSON such as --'+flag+" '[X,Y]'.":''));seen.add(identity);
   let value;
   if(forced!==undefined){if(inline!==undefined)bad('--'+flag+' takes no value.');value=forced;}
   else if(type.type==='boolean'){
@@ -47,12 +48,14 @@ export function parseArguments(schema,words,{read=readText,defaultImage=false}={
    if(type.type==='integer'||type.type==='number'){value=Number(raw);if(!Number.isFinite(value))bad('--'+flag+' must be numeric.');}
    else if(type.type==='array'){
     if(raw.startsWith('['))value=JSON.parse(raw);
+    else if(repeatable){if(!raw.trim())bad('--'+flag+' has an empty item.');value=[raw];}
     else {const parts=raw.split(',');if(parts.some(v=>!v.trim()))bad('--'+flag+' has an empty array item.');value=parts.map(v=>type.items?.type==='integer'?Number(v):v);}
    }
    else if(type.type==='object')value=JSON.parse(raw);
    else value=raw;
   }
   if(nested)(result.observe??={})[key]=value;
+  else if(repeatable)result[key]=[...(result[key]||[]),...value];
   else result[key]=key==='observe'&&type.type==='object'?{with_image:false,...value}:value;
  }
  // A literal section query is usually discovery of controls, not a visual

@@ -38,6 +38,8 @@ test('native C# anti-drift cursor trajectory caps, permanent takeover persistenc
   assert.equal(preview.status, 0, preview.stdout + preview.stderr);
   assert.match(preview.stdout, /Visual renders and glow checks passed/);
   assert.ok(fs.existsSync(path.join(previewDir, 'hud-states.png')), 'HUD states sheet rendered with active Pause and paused Play states');
+  assert.ok(fs.existsSync(path.join(previewDir, 'task-and-guard.png')), 'Task panel and idle guard bar rendered');
+  assert.ok(fs.existsSync(path.join(previewDir, 'pointer-tag.png')), 'Pointer single-line thought/action tag rendered');
 });
 
 test('Windows AxonHost injects atomic [AbsoluteMoveInput, MouseInput] pairs and clips cursor during click', () => {
@@ -404,6 +406,131 @@ test('pause and resume suspend automation in place while preserving service, tas
     assert.equal(runtime.grants.size, 0, 'Stop still revokes all grants');
     await assert.rejects(call(runtime, 'computer_resume', {}), err => err.code === 'control_stopped');
     assert.equal(ready.session_handle, runtime.sessionHandle);
+  } finally {
+    fs.rmSync(runtime.guardFile, {force: true});
+  }
+});
+
+test('idle guard protects active user before grabbing mouse, coalesces consecutive steps, and tasks/thought drive HUD and pointer', async () => {
+  const {runtime, guardian} = makeMockRuntime({permissionMode: 'takeover', permanentTakeover: true});
+  const sentMessages = [];
+  const origSend = guardian.send.bind(guardian);
+  guardian.send = msg => { sentMessages.push(msg); return origSend(msg); };
+  guardian.capabilities = {idle_guard: true, task_hud: true, permanent_takeover: true, pause_resume: true};
+
+  let realInputSeq = 1;
+  let approvedSeq = -1;
+  let userIdleMs = 3000; // user moved mouse 3s ago (< 15s threshold)
+  let nextGuardDecision = 'pause';
+  let guardPrompts = 0;
+
+  const baseRequest = guardian.request.bind(guardian);
+  guardian.request = async msg => {
+    if (msg.op === 'tasks') {
+      sentMessages.push(msg);
+      return {allowed: true, count: msg.clear ? 0 : (msg.steps?.length ?? 0), thought: msg.thought ?? ''};
+    }
+    if (msg.op === 'idle_guard') {
+      const limitMs = (guardian.idleGuardSeconds ?? 10) * 1000;
+      const busy = limitMs > 0 && realInputSeq > 0 && realInputSeq !== approvedSeq && userIdleMs < limitMs;
+      if (!busy) return {allowed: true, state: 'active', decision: 'clear'};
+      guardPrompts++;
+      if (nextGuardDecision === 'pause') {
+        guardian.emit('state', 'paused', 'idle_guard');
+        return {allowed: false, paused: true, state: 'paused', decision: 'paused'};
+      }
+      approvedSeq = realInputSeq;
+      return {allowed: true, state: 'active', decision: 'allowed'};
+    }
+    return baseRequest(msg);
+  };
+
+  try {
+    await runtime.ready();
+
+    // 1. Configure custom idle_guard_seconds = 15 via CLI flags
+    const cfgArgs = parseArguments(describeCommand('takeover').inputSchema, ['--mode', 'status', '--idle-guard-seconds', '15']);
+    const cfg = await call(runtime, 'computer_takeover', cfgArgs);
+    assert.equal(cfg.idle_guard_seconds, 15);
+    assert.equal(runtime.status().idle_guard_seconds, 15);
+
+    // 2. Parse repeatable --item flags WITH commas inside titles + --thought
+    const taskArgs = parseArguments(describeCommand('tasks').inputSchema, [
+      '--item', 'done:Open CanvasDraw, check layout',
+      '--item', 'in_progress:Click File, open Export menu',
+      '--item', 'pending:Save final PNG',
+      '--thought', 'Canvas ready; opening File -> Export next'
+    ]);
+    const taskOut = await call(runtime, 'computer_tasks', taskArgs);
+    assert.equal(taskOut.count, 3);
+    assert.equal(taskOut.steps[0].status, 'done');
+    assert.equal(taskOut.steps[0].title, 'Open CanvasDraw, check layout');
+    assert.equal(taskOut.steps[1].status, 'in_progress');
+    assert.equal(taskOut.thought, 'Canvas ready; opening File -> Export next');
+
+    // 3. Snapshot is read-only: does NOT grab mouse, so idle_guard does not prompt
+    const obs1 = await call(runtime, 'computer_snapshot', {hwnd: 77, with_image: true, reason: 'Read window'});
+    assert.equal(guardPrompts, 0);
+
+    // 4. User moved mouse 3s ago (< 15s) and clicks "Pause" on the guard bar -> enters paused cleanly without revoking grants
+    nextGuardDecision = 'pause';
+    await assert.rejects(
+      call(runtime, 'computer_click', {hwnd: 77, observation_id: obs1.metadata.observation_id, index: 1, risk: 'routine', reason: 'Click File', thought: 'Clicking File menu'}),
+      err => err.code === 'control_inactive' && err.paused === true
+    );
+    assert.equal(guardPrompts, 1);
+    assert.equal(runtime.state, 'paused');
+    assert.equal(runtime.grants.size, 1);
+
+    // 5. Resume, take snapshot, and this time user clicks "Allow" -> step runs AND consecutive step without new user input does NOT prompt again!
+    guardian.emit('state', 'active', 'human_resume');
+    guardian.emit('resume', 'active', 'human_resume');
+    const obs2 = await call(runtime, 'computer_snapshot', {hwnd: 77, with_image: true, reason: 'Fresh frame after resume'});
+    nextGuardDecision = 'allow';
+    const step1 = await call(runtime, 'computer_click', {
+      hwnd: 77,
+      observation_id: obs2.metadata.observation_id,
+      index: 1,
+      risk: 'routine',
+      reason: 'Click File',
+      thought: 'Opened File menu, selecting Export next'
+    });
+    assert.equal(step1.input_completed, true);
+    assert.equal(guardPrompts, 2, 'prompted once because user was active');
+
+    // Consecutive step while user has NOT touched mouse/keyboard again (realInputSeq unchanged): NO second prompt!
+    const step2 = await call(runtime, 'computer_click', {
+      hwnd: 77,
+      observation_id: step1.metadata.observation_id,
+      index: 2,
+      risk: 'routine',
+      reason: 'Click Export',
+      thought: 'Export submenu open, clicking PNG next'
+    });
+    assert.equal(step2.input_completed, true);
+    assert.equal(guardPrompts, 2, 'no duplicate prompt when user did not touch mouse/keyboard between consecutive steps');
+
+    // Verify pointer thought rode along on activity messages
+    assert.ok(sentMessages.some(m => m.op === 'activity' && m.thought === 'Export submenu open, clicking PNG next'));
+
+    // 6. User touches mouse again during LLM think gap (realInputSeq++, userIdleMs = 2000) -> guard prompts again!
+    realInputSeq++;
+    userIdleMs = 2000;
+    const step3 = await call(runtime, 'computer_click', {
+      hwnd: 77,
+      observation_id: step2.metadata.observation_id,
+      index: 3,
+      risk: 'routine',
+      reason: 'Click PNG',
+      thought: 'Saving PNG'
+    });
+    assert.equal(step3.input_completed, true);
+    assert.equal(guardPrompts, 3, 'prompted again after user touched mouse during LLM think time');
+
+    // 7. Ending task clears checklist and thought
+    await call(runtime, 'computer_end', {});
+    assert.equal(runtime.currentTasks.length, 0);
+    assert.equal(runtime.latestThought, '');
   } finally {
     fs.rmSync(runtime.guardFile, {force: true});
   }

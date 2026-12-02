@@ -113,6 +113,7 @@ namespace Axon
         {
             get { return _hooksOk && Interlocked.Read(ref _realEvents) + Interlocked.Read(ref _injectedEvents) > 0; }
         }
+        internal static long RealEvents { get { return Interlocked.Read(ref _realEvents); } }
 
         // GetLastInputInfo needs no hook. It counts synthetic input too, so
         // anything arriving right after one of Computer Use's own injections is treated

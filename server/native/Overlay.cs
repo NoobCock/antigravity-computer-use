@@ -128,15 +128,16 @@ namespace Axon
         static Glow _glow;
         static BannerForm _banner;
         static CursorForm _cursor;
+        static CaptionForm _caption;
         static System.Windows.Forms.Timer _idleTimer;
         static volatile bool _stopRequested;
         static volatile bool _enabled = true;
         static volatile bool _ready;
-        static IntPtr _markerHwnd, _bannerHwnd, _cursorHwnd;
+        static IntPtr _markerHwnd, _bannerHwnd, _cursorHwnd, _captionHwnd;
         static IntPtr[] _glowHwnds = new IntPtr[0];
         static IntPtr[] OwnWindows() {
-            IntPtr[] glow=_glowHwnds;IntPtr[] all=new IntPtr[glow.Length+3];
-            all[0]=_markerHwnd;all[1]=_bannerHwnd;all[2]=_cursorHwnd;Array.Copy(glow,0,all,3,glow.Length);return all;
+            IntPtr[] glow=_glowHwnds;IntPtr[] all=new IntPtr[glow.Length+4];
+            all[0]=_markerHwnd;all[1]=_bannerHwnd;all[2]=_cursorHwnd;all[3]=_captionHwnd;Array.Copy(glow,0,all,4,glow.Length);return all;
         }
         static string _fontName;
 
@@ -235,9 +236,17 @@ namespace Axon
         internal static bool IsOwnWindow(IntPtr h)
         {
             if (h == IntPtr.Zero) return false;
-            if (h == _markerHwnd || h == _bannerHwnd || h == _cursorHwnd) return true;
+            if (h == _markerHwnd || h == _bannerHwnd || h == _cursorHwnd || h == _captionHwnd) return true;
             foreach (IntPtr strip in _glowHwnds) if (h == strip) return true;
             return false;
+        }
+        internal static void SetPointerNote(string thought, string act) {
+            if (!Enabled || _marker == null) return;
+            try { _marker.BeginInvoke((MethodInvoker)delegate { if (_caption != null) _caption.UpdateNote(thought, act); }); } catch { }
+        }
+        internal static void ClearPointerNote() {
+            if (_marker == null) return;
+            try { _marker.BeginInvoke((MethodInvoker)delegate { if (_caption != null) _caption.ClearNote(); }); } catch { }
         }
 
         // Every overlay window carries a window property naming it as ours, so
@@ -379,6 +388,7 @@ namespace Axon
                 _glow = new Glow(); _glow.Bright(GlowLevel); _glowHwnds = _glow.Handles(); foreach (IntPtr strip in _glowHwnds) { Exclude(strip); Mark(strip); }
                 _banner = new BannerForm(); _banner.CreateControl(); _bannerHwnd = _banner.Handle; Exclude(_bannerHwnd); Mark(_bannerHwnd);
                 _cursor = new CursorForm(); _cursor.CreateControl(); _cursorHwnd = _cursor.Handle; Exclude(_cursorHwnd); Mark(_cursorHwnd);
+                _caption = new CaptionForm(); _caption.CreateControl(); _captionHwnd = _caption.Handle; Exclude(_captionHwnd); Mark(_captionHwnd);
 
                 _idleTimer = new System.Windows.Forms.Timer();
                 _idleTimer.Interval = 2200;
@@ -388,6 +398,7 @@ namespace Axon
                     try { _glow.Exit(DesktopVisuals.NormalLeave); } catch { }
                     try { _banner.Vanish(); } catch { }
                     try { _cursor.Vanish(); } catch { }
+                    try { _caption.SuspendFollow(); } catch { }
                 };
 
                 _ready = true;
@@ -397,7 +408,7 @@ namespace Axon
             finally
             {
                 _ready = false;
-                _markerHwnd = _bannerHwnd = _cursorHwnd = IntPtr.Zero; _glowHwnds = new IntPtr[0];
+                _markerHwnd = _bannerHwnd = _cursorHwnd = _captionHwnd = IntPtr.Zero; _glowHwnds = new IntPtr[0];
             }
         }
 
@@ -513,7 +524,7 @@ namespace Axon
                 if (vdm.GetWindowDesktopId(fg, out id) != 0 || id == Guid.Empty) return;
 
                 // The glow is not moved: it belongs to its window's desktop.
-                IntPtr[] all = new IntPtr[] { _markerHwnd, _bannerHwnd, _cursorHwnd };
+                IntPtr[] all = new IntPtr[] { _markerHwnd, _bannerHwnd, _cursorHwnd, _captionHwnd };
                 foreach (IntPtr h in all)
                 {
                     if (h == IntPtr.Zero) continue;
@@ -525,11 +536,11 @@ namespace Axon
 
         internal static void HideImmediate() {
             if(_marker==null)return;
-            try { _marker.Invoke((MethodInvoker)delegate { _glow.Suspend(); _banner.Hide(); _cursor.Hide(); _marker.Hide(); }); } catch { }
+            try { _marker.Invoke((MethodInvoker)delegate { _glow.Suspend(); _banner.Hide(); _cursor.Hide(); if(_caption!=null)_caption.HideNow(); _marker.Hide(); }); } catch { }
         }
         internal static void HideAll() {
             if (_marker == null) return;
-            try { _marker.BeginInvoke((MethodInvoker)delegate { _glow.Exit(DesktopVisuals.NormalLeave); _banner.Vanish(); _cursor.Vanish(); _marker.Hide(); }); } catch { }
+            try { _marker.BeginInvoke((MethodInvoker)delegate { _glow.Exit(DesktopVisuals.NormalLeave); _banner.Vanish(); _cursor.Vanish(); if(_caption!=null)_caption.SuspendFollow(); _marker.Hide(); }); } catch { }
         }
         internal static void MarkActive()
         {
@@ -543,7 +554,10 @@ namespace Axon
                     try
                     {
                         _glow.Resume();
-                        if (Environment.GetEnvironmentVariable("AGCU_GUARDIAN") == "1") _cursor.FollowRealCursor();
+                        if (Environment.GetEnvironmentVariable("AGCU_GUARDIAN") == "1") {
+                            _cursor.FollowRealCursor();
+                            if (_caption != null) _caption.FollowRealCursor();
+                        }
                         if (Environment.GetEnvironmentVariable("AGCU_GUARDIAN") != "1") _banner.Appear();
                         if (_idleTimer != null) { _idleTimer.Stop(); _idleTimer.Start(); }
                     }
@@ -1518,6 +1532,7 @@ namespace Axon
                     float scale=ScreenScale(Screen.FromPoint(new Point(p.X,p.Y)));
                     if(scale!=_scale) {_scale=scale;Size=new Size((int)(96*scale),(int)(96*scale));RedrawKept();}
                     PlaceAt(p.X-(int)(48*scale),p.Y-(int)(48*scale));
+                    if(_caption!=null&&_caption.Following)_caption.Snap(p.X,p.Y);
                 };
                 _rippling=new System.Windows.Forms.Timer();_rippling.Interval=16;
                 _rippling.Tick += delegate {
@@ -1530,6 +1545,7 @@ namespace Axon
                     try {BeginInvoke((MethodInvoker)delegate {
                         Interlocked.Exchange(ref _posted,0);
                         if(_following&&Visible)SlideTo(_atX-(int)(48*_scale),_atY-(int)(48*_scale));
+                        if(_caption!=null&&_caption.Following)_caption.Snap(_atX,_atY);
                     });}catch {Interlocked.Exchange(ref _posted,0);}
                 };
             }
@@ -1640,6 +1656,129 @@ namespace Axon
             }
             protected override void Dispose(bool disposing) {
                 if(disposing){_follow.Dispose();_hover.Dispose();_rippling.Dispose();}base.Dispose(disposing);
+            }
+        }
+
+        // External click-through pointer HUD: zero-latency follow + 1-line rotation (thought <-> action).
+        sealed class CaptionForm : GhostForm
+        {
+            readonly System.Windows.Forms.Timer _tick;
+            string _thought = "", _act = "", _shown = "";
+            bool _shownAct, _wantAct, _active;
+            DateTime _actUntil = DateTime.MinValue, _swappedAt = DateTime.MinValue;
+            float _s = 1f, _dipW = 96f, _dipH = 26f;
+
+            internal bool Following { get { return _active; } }
+
+            internal CaptionForm() : base(true)
+            {
+                Bounds = new Rectangle(-10000, -10000, 120, 26);
+                _tick = new System.Windows.Forms.Timer();
+                _tick.Interval = 220;
+                _tick.Tick += delegate { Step(); };
+            }
+
+            internal void UpdateNote(string thought, string act)
+            {
+                if (thought != null) _thought = thought.Trim();
+                if (act != null)
+                {
+                    _act = act.Trim();
+                    if (_act.Length > 0) { _actUntil = DateTime.UtcNow.AddMilliseconds(1800); _wantAct = true; _swappedAt = DateTime.UtcNow; }
+                }
+                Sync(true);
+            }
+
+            internal void ClearNote()
+            {
+                _thought = ""; _act = ""; _shown = ""; _active = false;
+                _tick.Stop();
+                if (Visible) Hide();
+            }
+
+            internal void FollowRealCursor()
+            {
+                _active = true;
+                if (!_tick.Enabled) _tick.Start();
+                Sync(false);
+            }
+
+            internal void SuspendFollow()
+            {
+                _active = false; _tick.Stop();
+                if (Visible) Hide();
+            }
+
+            internal void HideNow()
+            {
+                if (Visible) Hide();
+            }
+
+            void Step()
+            {
+                if (!_active) return;
+                DateTime now = DateTime.UtcNow;
+                bool hasAct = _act.Length > 0 && now < _actUntil;
+                if (!hasAct && _act.Length > 0) _act = "";
+                if (hasAct && _thought.Length > 0 && _thought != _act && (now - _swappedAt).TotalMilliseconds >= 2000)
+                {
+                    _wantAct = !_wantAct;
+                    _swappedAt = now;
+                }
+                Sync(false);
+            }
+
+            void Sync(bool forceSnap)
+            {
+                if (!_active) { if (Visible) Hide(); return; }
+                bool hasAct = _act.Length > 0 && DateTime.UtcNow < _actUntil;
+                bool useAct = hasAct && (_thought.Length == 0 || _wantAct);
+                string next = useAct ? _act : _thought;
+                if (next.Length == 0) { if (Visible) Hide(); return; }
+                NPOINT p;
+                if (!GetCursorPos(out p)) return;
+                float sc = ScreenScale(Screen.FromPoint(new Point(p.X, p.Y)));
+                if (next != _shown || useAct != _shownAct || sc != _s || !Visible)
+                {
+                    _shown = next; _shownAct = useAct; _s = sc;
+                    using (Bitmap tmp = new Bitmap(1, 1))
+                    using (Graphics g = Graphics.FromImage(tmp))
+                    {
+                        SizeF sz = DesktopVisuals.MeasurePointerTag(g, _shown, _shownAct);
+                        _dipW = sz.Width; _dipH = sz.Height;
+                    }
+                    Size = new Size(Math.Max(16, (int)Math.Ceiling(_dipW * _s)), Math.Max(16, (int)Math.Ceiling(_dipH * _s)));
+                    Alpha = 1f;
+                    Redraw();
+                    Snap(p.X, p.Y);
+                    if (!Visible) { Show(); TopMost = true; }
+                }
+                else if (forceSnap) Snap(p.X, p.Y);
+            }
+
+            internal void Snap(int cx, int cy)
+            {
+                if (!IsHandleCreated || _shown.Length == 0) return;
+                Rectangle wk = Screen.FromPoint(new Point(cx, cy)).WorkingArea;
+                int ox = (int)Math.Round(18 * _s), oy = (int)Math.Round(20 * _s), pad = (int)Math.Round(8 * _s);
+                int x = cx + ox, y = cy + oy;
+                if (x + Width > wk.Right - pad) x = cx - Width - (int)Math.Round(12 * _s);
+                if (y + Height > wk.Bottom - pad) y = cy - Height - (int)Math.Round(12 * _s);
+                x = Math.Max(wk.Left + pad, Math.Min(x, wk.Right - Width - pad));
+                y = Math.Max(wk.Top + pad, Math.Min(y, wk.Bottom - Height - pad));
+                SlideTo(x, y); // zero GDI upload, pure window pos update
+            }
+
+            protected override void Render(Graphics g)
+            {
+                g.ScaleTransform(_s, _s);
+                DesktopVisuals.PointerTag(g, _shown, _dipW, _dipH, _shownAct, SystemInformation.HighContrast);
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing) _tick.Dispose();
+                base.Dispose(disposing);
             }
         }
 

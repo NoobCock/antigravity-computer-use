@@ -219,6 +219,14 @@ final class MacGuardian: NSObject {
     let hostManaged = ProcessInfo.processInfo.environment["AGCU_PERMISSION_MODE"] == "host-managed"
     let takeoverPolicy = ProcessInfo.processInfo.environment["AGCU_PERMISSION_MODE"] == "takeover"
     var permanentTakeover = false
+    var idleGuardSeconds = 10
+    var approvedIdleAt = Date.distantPast
+    func setIdleGuardSeconds(_ sec: Int) {
+        idleGuardSeconds = max(0, min(30, sec))
+        visuals.idleGuardSeconds = idleGuardSeconds
+        visuals.savePreference("idle_guard_seconds", idleGuardSeconds)
+        emit(["ev": "settings", "takeover_mode": "manual", "permanent_takeover": permanentTakeover, "idle_guard_seconds": idleGuardSeconds])
+    }
     func setPermanentTakeover(_ enabled: Bool) {
         permanentTakeover = enabled
         visuals.permanentTakeover = enabled
@@ -228,7 +236,7 @@ final class MacGuardian: NSObject {
             (remembered, rememberedSeen, _) = MacGuardian.loadRememberedState(MacGuardian.approvalsFile, now: Date().timeIntervalSince1970)
         }
         _ = MacGuardian.saveRemembered(MacGuardian.approvalsFile, remembered, rememberedSeen, permanentTakeover: enabled)
-        emit(["ev": "settings", "takeover_mode": "manual", "permanent_takeover": enabled])
+        emit(["ev": "settings", "takeover_mode": "manual", "permanent_takeover": enabled, "idle_guard_seconds": idleGuardSeconds])
     }
     func run() throws -> Never {
         _ = NSApplication.shared; NSApp.setActivationPolicy(.accessory)
@@ -242,16 +250,18 @@ final class MacGuardian: NSObject {
         }
         visuals.onStop = { [weak self] in self?.stop("button") }
         visuals.onToggleTakeover = { [weak self] in guard let self = self else { return }; self.setPermanentTakeover(!self.permanentTakeover) }
+        visuals.onChangeIdleGuard = { [weak self] sec in self?.setIdleGuardSeconds(sec) }
         retireSmartMode()
         visuals.loadPreferences()
+        idleGuardSeconds = visuals.idleGuardSeconds
         (_, _, let savedTakeover) = MacGuardian.loadRememberedState(MacGuardian.approvalsFile, now: Date().timeIntervalSince1970)
         permanentTakeover = visuals.permanentTakeover || savedTakeover
         visuals.permanentTakeover = permanentTakeover
         state = MacFence.latchBlocks(MacFence.latch) ? "stopped" : "idle"
         try writeState(); visuals.hide()
-        emit(["ev": "settings", "takeover_mode": "manual", "permanent_takeover": permanentTakeover])
+        emit(["ev": "settings", "takeover_mode": "manual", "permanent_takeover": permanentTakeover, "idle_guard_seconds": idleGuardSeconds])
         emit(["ev": "ready", "pid": Int(getpid()), "hotkey": false, "presence": false, "platform": "darwin",
-              "clear_stop": true, "session_reason": true, "remembered_approvals": true, "access_tiers": true, "prompt_card": true, "permanent_takeover": true, "pause_resume": true])
+              "clear_stop": true, "session_reason": true, "remembered_approvals": true, "access_tiers": true, "prompt_card": true, "permanent_takeover": true, "pause_resume": true, "idle_guard": true, "task_hud": true])
         timer = Timer(timeInterval: 0.07, repeats: true) { [weak self] _ in self?.tick() }
         RunLoop.main.add(timer!, forMode: .common); RunLoop.main.add(timer!, forMode: .modalPanel)
         Thread.detachNewThread { [weak self] in
@@ -453,7 +463,7 @@ final class MacGuardian: NSObject {
                     reply(["stop_nonce":nonce,"guardian_pid":Int(getpid()),"guard_file":(MacFence.file as NSString).lastPathComponent,"workers_stopped":exited,"input_cleanup_confirmed":clean])
                 }
             case "end":
-                clearGrants(); set(["stopped", "paused"].contains(state) ? state : "idle"); visuals.hide()
+                clearGrants(); approvedIdleAt = .distantPast; visuals.taskItems.removeAll(); visuals.latestThought = ""; set(["stopped", "paused"].contains(state) ? state : "idle"); visuals.hide()
                 if let nonce = str(message["end_nonce"]), macStopNonceValid(nonce) {
                     let exited = macWaitForWorkers()
                     let native = try? MacFence.read()
@@ -463,6 +473,46 @@ final class MacGuardian: NSObject {
                     if !clean { stop("end_cleanup_unconfirmed"); visuals.hide() }
                     reply(["end_nonce":nonce,"guardian_pid":Int(getpid()),"guard_file":(MacFence.file as NSString).lastPathComponent,"workers_stopped":exited,"input_cleanup_confirmed":clean,"controls_visible":visuals.visible])
                 } else { reply(["controls_visible": visuals.visible]) }
+            case "tasks":
+                visuals.setHost(name: str(message["host_name"]), path: str(message["host_path"]))
+                if (message["clear"] as? Bool) == true {
+                    visuals.taskItems.removeAll(); visuals.latestThought = ""
+                } else {
+                    if let raw = message["steps"] as? [[String: Any]] {
+                        visuals.taskItems = raw.prefix(16).compactMap { d in
+                            guard let t = (d["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
+                            let st = ((d["status"] as? String) ?? "pending").lowercased()
+                            return (String(t.prefix(160)), ["pending", "in_progress", "done", "failed", "skipped"].contains(st) ? st : "pending")
+                        }
+                    }
+                    if let th = (message["thought"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) { visuals.latestThought = String(th.prefix(220)) }
+                    if !visuals.taskItems.isEmpty && state != "stopped" && !visuals.captureHidden && !visuals.visible { visuals.show(state) }
+                }
+                reply(["allowed": true, "count": visuals.taskItems.count, "thought": visuals.latestThought])
+            case "idle_guard":
+                if state == "stopped" || state == "paused" {
+                    reply(["allowed": false, "paused": state == "paused", "idle_guard_seconds": idleGuardSeconds, "decision": state]); return
+                }
+                let idleSec = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .null)
+                let sinceOk = Date().timeIntervalSince(approvedIdleAt)
+                let busy = idleGuardSeconds > 0 && idleSec < Double(idleGuardSeconds) && sinceOk > max(0.65, idleSec + 0.05)
+                if !busy {
+                    reply(["allowed": true, "idle_ms": Int(idleSec * 1000), "idle_guard_seconds": idleGuardSeconds, "decision": "clear"]); return
+                }
+                let bar = visuals.visible ? visuals.panel?.frame : nil
+                visuals.beginPrompt()
+                let why = (str(message["reason"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let ask = "Active input · Allow takeover?\n\nYou moved the mouse or typed within the last \(idleGuardSeconds) s." + (why.isEmpty ? "" : "\n\nNext step: " + String(why.prefix(200)))
+                var timedOut = false, ignored = false
+                let ok = MacAccessPrompt.runChoice(message: ask, fallback: "Allow mouse takeover?", bar: bar, onPanel: { [weak self] in self?.prompt = $0 }, timedOut: &timedOut, choseTakeover: &ignored)
+                tick(); visuals.endPrompt()
+                if ok && state != "stopped" {
+                    approvedIdleAt = Date()
+                    reply(["allowed": true, "idle_guard_seconds": idleGuardSeconds, "decision": "allowed"])
+                } else {
+                    if state == "active" { _ = pauseControl("idle_guard") }
+                    reply(["allowed": false, "paused": state == "paused", "idle_guard_seconds": idleGuardSeconds, "decision": state == "stopped" ? "stopped" : "paused"])
+                }
             case "capture": visuals.hideForCapture(); reply(["allowed": true])
             case "capture_end": visuals.finishCapture(state)
             case "activity":
@@ -487,6 +537,7 @@ final class MacGuardian: NSObject {
             case "shutdown": if state != "idle" { stop("shutdown") }; visuals.hide(); watchdog?.terminate(); exit(0)
             case "takeover":
                 visuals.setHost(name: str(message["host_name"]), path: str(message["host_path"]))
+                if let customIg = (message["idle_guard_seconds"] as? NSNumber)?.intValue { setIdleGuardSeconds(customIg) }
                 let mode = str(message["mode"]) ?? "status"
                 if !rememberedLoaded {
                     rememberedLoaded = true
@@ -495,16 +546,16 @@ final class MacGuardian: NSObject {
                     if loaded.2 { permanentTakeover = true; visuals.permanentTakeover = true }
                 }
                 if mode == "status" {
-                    reply(["allowed": true, "permanent_takeover": permanentTakeover, "host_managed": hostManaged, "auto_approve_active": hostManaged || permanentTakeover, "state": state, "decision": "status"]); return
+                    reply(["allowed": true, "permanent_takeover": permanentTakeover, "idle_guard_seconds": idleGuardSeconds, "host_managed": hostManaged, "auto_approve_active": hostManaged || permanentTakeover, "state": state, "decision": "status"]); return
                 }
                 if mode == "disable" {
                     setPermanentTakeover(false)
-                    reply(["allowed": true, "permanent_takeover": false, "host_managed": hostManaged, "auto_approve_active": hostManaged, "state": state, "decision": "disabled"]); return
+                    reply(["allowed": true, "permanent_takeover": false, "idle_guard_seconds": idleGuardSeconds, "host_managed": hostManaged, "auto_approve_active": hostManaged, "state": state, "decision": "disabled"]); return
                 }
-                guard mode == "enable" else { reply(["allowed": false, "state": state, "decision": "bad_mode"]); return }
-                guard state != "stopped", state != "paused" else { reply(["allowed": false, "permanent_takeover": permanentTakeover, "state": state, "decision": "stopped"]); return }
+                guard mode == "enable" else { reply(["allowed": false, "idle_guard_seconds": idleGuardSeconds, "state": state, "decision": "bad_mode"]); return }
+                guard state != "stopped", state != "paused" else { reply(["allowed": false, "permanent_takeover": permanentTakeover, "idle_guard_seconds": idleGuardSeconds, "state": state, "decision": "stopped"]); return }
                 if hostManaged || permanentTakeover {
-                    reply(["allowed": true, "permanent_takeover": permanentTakeover, "host_managed": hostManaged, "auto_approve_active": true, "state": state, "decision": "already_enabled"]); return
+                    reply(["allowed": true, "permanent_takeover": permanentTakeover, "idle_guard_seconds": idleGuardSeconds, "host_managed": hostManaged, "auto_approve_active": true, "state": state, "decision": "already_enabled"]); return
                 }
                 try ensureWatchdog()
                 let bar = visuals.visible ? visuals.panel?.frame : nil

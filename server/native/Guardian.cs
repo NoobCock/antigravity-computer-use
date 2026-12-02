@@ -428,6 +428,14 @@ namespace Axon {
         readonly ToolTip tips = new ToolTip();
         HudButton pauseButton, stopButton, modeButton;
         BarMenu menu;
+        TaskPanelForm taskPanel;
+        GuardBarForm guardBar;
+        readonly List<DesktopVisuals.TaskItem> taskItems=new List<DesktopVisuals.TaskItem>();
+        string latestThought="";
+        int idleGuardSeconds=10;
+        long approvedRealEvents=-1;
+        DateTime allowGraceUntil=DateTime.MinValue;
+        object pendingGuardId;
         // A menu that is closing is already closed to everything that asks.
         bool MenuOpen {get {return menu!=null&&!menu.IsDisposed&&menu.Visible&&!menu.Dismissing;}}
         void CloseMenu(bool atOnce=false) {if(menu!=null&&!menu.IsDisposed&&menu.Visible)menu.Dismiss(atOnce);}
@@ -567,8 +575,8 @@ namespace Axon {
                 SetState(ControlFence.LatchBlocks(StopLatch)?"stopped":"idle");
                 DismissControls();
                 initialized=true;
-                Emit(new {ev="settings",takeover_mode=takeover.Mode,record_visuals=recordVisuals,permanent_takeover=permanentTakeover});
-                Emit(new { ev="ready", pid=Process.GetCurrentProcess().Id, hotkey=true, pause_hotkey=pauseRegistered, presence=true,desktop_context=DesktopContext.Inspect(),clear_stop=true,session_reason=true,remembered_approvals=true,access_tiers=true,prompt_card=true,permanent_takeover=true,pause_resume=true });
+                Emit(new {ev="settings",takeover_mode=takeover.Mode,record_visuals=recordVisuals,permanent_takeover=permanentTakeover,idle_guard_seconds=idleGuardSeconds});
+                Emit(new { ev="ready", pid=Process.GetCurrentProcess().Id, hotkey=true, pause_hotkey=pauseRegistered, presence=true,desktop_context=DesktopContext.Inspect(),clear_stop=true,session_reason=true,remembered_approvals=true,access_tiers=true,prompt_card=true,permanent_takeover=true,pause_resume=true,idle_guard=true,task_hud=true });
                 Thread reader = new Thread(Read); reader.IsBackground = true; reader.Start();
                 return true;
         }
@@ -588,8 +596,9 @@ namespace Axon {
                 else {CancelBody();entering=false;leaving=true;leaveFrom=barAlpha;leaveAt=DateTime.UtcNow;motion.Start();}
             }
             else if(leaving&&captureHidden)HideNow();
+            SyncAttachments();
         }
-        void HideNow() {CancelBody();entering=leaving=false;barAlpha=1;Hide();}
+        void HideNow() {CancelBody();entering=leaving=false;barAlpha=1;Hide();SyncAttachments();}
         bool captureReturn;
         void ShowControls(int milliseconds) {Interlocked.Increment(ref visibilityEpoch);controlsRequested=true;controlsUntil=milliseconds>0?DateTime.UtcNow.AddMilliseconds(milliseconds):DateTime.MaxValue;SyncVisibility();}
         void DismissControls() {Interlocked.Increment(ref visibilityEpoch);controlsRequested=false;SyncVisibility();}
@@ -617,13 +626,14 @@ namespace Axon {
                 }
             } catch {}
         }
-        protected override void OnVisibleChanged(EventArgs e) {base.OnVisibleChanged(e);if(Visible)Present();}
+        protected override void OnVisibleChanged(EventArgs e) {base.OnVisibleChanged(e);if(Visible)Present();SyncAttachments();}
+        protected override void OnLocationChanged(EventArgs e) {base.OnLocationChanged(e);SyncAttachments();}
         // Size, shape and place for one monitor's scale.
         void ApplyScale(float scale,Screen screen) {
             CancelBody();visualScale=scale;
             ClientSize=new Size((int)Math.Round(DesktopVisuals.HudWidth*scale),(int)Math.Round(DesktopVisuals.HudHeight*scale));
             pauseButton.Place();stopButton.Place();modeButton.Place();
-            Location=Home(screen.WorkingArea);Present();
+            Location=Home(screen.WorkingArea);Present();SyncAttachments();
         }
         Point Home(Rectangle work) {return HomeFor(dock,work);}
         Point HomeFor(string name,Rectangle work) {
@@ -990,6 +1000,8 @@ namespace Axon {
                 // ignored; the next save rewrites it as manual.
                 recordVisuals=prefs.ContainsKey("record_visuals")&&Convert.ToBoolean(prefs["record_visuals"]);
                 if(prefs.ContainsKey("permanent_takeover")&&Convert.ToBoolean(prefs["permanent_takeover"]))permanentTakeover=true;
+                int ig;
+                if(prefs.ContainsKey("idle_guard_seconds")&&Int32.TryParse(Convert.ToString(prefs["idle_guard_seconds"]),out ig)&&ig>=0&&ig<=30)idleGuardSeconds=ig;
                 string saved=prefs.ContainsKey("bar_dock")?Convert.ToString(prefs["bar_dock"]):null;
                 if(saved=="free") {
                     double x=Convert.ToDouble(prefs["bar_x"],System.Globalization.CultureInfo.InvariantCulture),y=Convert.ToDouble(prefs["bar_y"],System.Globalization.CultureInfo.InvariantCulture);
@@ -1003,22 +1015,29 @@ namespace Axon {
             ApplyGlowLevel();
         }
         void SavePreferences() {
-            try {string file=PreferenceFile,temp=file+".tmp";File.WriteAllText(temp,js.Serialize(new {takeover_mode=takeover.Mode,record_visuals=recordVisuals,permanent_takeover=permanentTakeover,bar_dock=dock,bar_x=dockX,bar_y=dockY,glow_brightness=glowLevel}));AtomicFile.Publish(temp,file);}catch {Emit(new {ev="visual_warning",message="Could not save control preference"});}
+            try {string file=PreferenceFile,temp=file+".tmp";File.WriteAllText(temp,js.Serialize(new {takeover_mode=takeover.Mode,record_visuals=recordVisuals,permanent_takeover=permanentTakeover,idle_guard_seconds=idleGuardSeconds,bar_dock=dock,bar_x=dockX,bar_y=dockY,glow_brightness=glowLevel}));AtomicFile.Publish(temp,file);}catch {Emit(new {ev="visual_warning",message="Could not save control preference"});}
         }
         void SetPermanentTakeover(bool enabled) {
             permanentTakeover=enabled;
             try {Approvals().PermanentTakeover=enabled;Approvals().Save(ApprovalFile);}catch {}
             SavePreferences();
-            Emit(new {ev="settings",takeover_mode=takeover.Mode,record_visuals=recordVisuals,permanent_takeover=permanentTakeover});
+            Emit(new {ev="settings",takeover_mode=takeover.Mode,record_visuals=recordVisuals,permanent_takeover=permanentTakeover,idle_guard_seconds=idleGuardSeconds});
+        }
+        void SetIdleGuardSeconds(int sec) {
+            idleGuardSeconds=Math.Max(0,Math.Min(30,sec));
+            SavePreferences();
+            Emit(new {ev="settings",takeover_mode=takeover.Mode,record_visuals=recordVisuals,permanent_takeover=permanentTakeover,idle_guard_seconds=idleGuardSeconds});
         }
         void ApplyRecordingPreference() {
             // Unlike the recording chrome, permission dialogs always remain excluded.
             captureExcluded=!recordVisuals&&SetWindowDisplayAffinity(Handle,0x11);
             if(recordVisuals)SetWindowDisplayAffinity(Handle,0);
+            if(taskPanel!=null&&!taskPanel.IsDisposed)taskPanel.Recordable(recordVisuals);
+            if(guardBar!=null&&!guardBar.IsDisposed)guardBar.Recordable(recordVisuals);
         }
         void ChangeRecordingPreference() {
             recordVisuals=!recordVisuals;ApplyRecordingPreference();Overlay.RecordVisuals(recordVisuals);if(ghost!=null&&!ghost.IsDisposed)ghost.Recordable(recordVisuals);SavePreferences();
-            Emit(new {ev="settings",takeover_mode=takeover.Mode,record_visuals=recordVisuals,permanent_takeover=permanentTakeover});
+            Emit(new {ev="settings",takeover_mode=takeover.Mode,record_visuals=recordVisuals,permanent_takeover=permanentTakeover,idle_guard_seconds=idleGuardSeconds});
         }
         // The Settings menu. It opens from the Settings button, belongs to
         // the bar and never outlives it.
@@ -1045,6 +1064,7 @@ namespace Axon {
             // One press steps to the next level; the glow changes at once.
             DesktopVisuals.MenuItem bright=new DesktopVisuals.MenuItem();bright.Id=3;bright.Text="Glow brightness";bright.Note=glowLevel=="bright"?"Bright":glowLevel=="medium"?"Medium":"Soft";items.Add(bright);
             DesktopVisuals.MenuItem perm=new DesktopVisuals.MenuItem();perm.Id=4;perm.Text="Permanent takeover (no prompts)";perm.Ticks=true;perm.Checked=permanentTakeover;items.Add(perm);
+            DesktopVisuals.MenuItem guard=new DesktopVisuals.MenuItem();guard.Id=6;guard.Text="Idle guard before mouse";guard.Note=idleGuardSeconds>0?(idleGuardSeconds+" s"):"Off";items.Add(guard);
             DesktopVisuals.MenuItem rule=new DesktopVisuals.MenuItem();rule.Kind="rule";items.Add(rule);
             DesktopVisuals.MenuItem foot=new DesktopVisuals.MenuItem();foot.Kind="foot";items.Add(foot);
             return items;
@@ -1064,6 +1084,10 @@ namespace Axon {
             else if(id==3){glowLevel=glowLevel=="soft"?"medium":glowLevel=="medium"?"bright":"soft";ApplyGlowLevel();SavePreferences();if(MenuOpen)menu.Refresh(MainMenu());}
             else if(id==4){SetPermanentTakeover(!permanentTakeover);if(MenuOpen)menu.Refresh(MainMenu());}
             else if(id==5){CloseMenu();if(state=="active"&&!prompting)PauseControl("menu");else if(state=="paused")ResumeControl("human_resume");}
+            else if(id==6){
+                int next=idleGuardSeconds<5?5:idleGuardSeconds<10?10:idleGuardSeconds<15?15:idleGuardSeconds<20?20:idleGuardSeconds<30?30:5;
+                SetIdleGuardSeconds(next);if(MenuOpen)menu.Refresh(MainMenu());
+            }
             else if(id>=10&&id<10+Docks.Length){CloseMenu();MoveToDock(Docks[id-10]);}
             else if(id==20){CloseMenu();MoveToDock("top-centre");}
         }
@@ -1526,6 +1550,8 @@ namespace Axon {
             }
             RefreshHud();
             if (state != "active") {
+                CancelIdleGuard(state);
+                if (state == "stopped") { ClearTaskUi(true); approvedRealEvents = -1; }
                 // Missing or failed ledgers must not interrupt the remaining
                 // cleanup or leave the guardian claiming an idle/paused state.
                 GuardCleanup.Run(StopWorkers,ControlFence.Recover,Overlay.HideAll,CursorSafety.Restore);
@@ -1541,12 +1567,13 @@ namespace Axon {
                 Emit(new {ev="visual_warning",message="Custom pointer unavailable; Windows pointer retained"});
             }
             if(updateVisibility) {
-                if(state=="active"||state=="paused")ShowControls(0);
+                if(state=="active"||state=="paused"||taskItems.Count>0)ShowControls(0);
                 else if(state=="stopped")ShowControls(releasing?0:4000);
                 // Session ended is a confirmation too: 4 s, then the bar leaves.
                 else if(ended&&BarShown)ShowControls(4000);
                 else DismissControls();
             }
+            SyncAttachments();
             Emit(new { ev="state", state=state, reason=reason, custom_cursor=CursorSafety.Applied });
         }
         void Emergency(string reason="request") {
@@ -1603,7 +1630,12 @@ namespace Axon {
             }
             if (state == "active") {
                 if(!CursorSafety.CheckWatchdog()){Emergency("cursor_watchdog_failed");return;}
-                if (DateTime.UtcNow.Ticks >= deadline || !NativeDeadline.Valid(bootDeadline,NativeDeadline.GetTickCount64())) { SetState("idle","session_expired"); return; }
+                if (pendingGuardId != null) {
+                    int sMs = ControlContract.Number("session_ms", 600000);
+                    long nowT = DateTime.UtcNow.Ticks, nextD = nowT + (long)sMs * TimeSpan.TicksPerMillisecond;
+                    ulong nextB = NativeDeadline.Create(nextD, nowT, NativeDeadline.GetTickCount64(), sMs);
+                    if (nextB > 0) { deadline = nextD; bootDeadline = nextB; try { WriteState(); } catch {} }
+                } else if (DateTime.UtcNow.Ticks >= deadline || !NativeDeadline.Valid(bootDeadline,NativeDeadline.GetTickCount64())) { SetState("idle","session_expired"); return; }
                 Overlay.MarkActive();
                 if (Overlay.ConsumeStop()) SetState("stopped");
             }
@@ -1620,7 +1652,7 @@ namespace Axon {
         }
         void Receive(Dictionary<string, object> m) {
             string op = Convert.ToString(m["op"]); object id=m.ContainsKey("id")?m["id"]:null;
-            if(op=="visual_status") {Emit(new {id=id,state=state,controls_visible=BarShown,bounds=new int[]{Left,Top,Width,Height},cursor=CursorSafety.Applied,watchdog_pid=CursorSafety.WatchdogPid,glow_opacity=Overlay.GlowOpacity,takeover_mode=takeover.Mode,record_visuals=recordVisuals,activity_hwnd=activityHwnd,activity_point=activityX==Int32.MinValue?null:new int[]{activityX,activityY},host_name=hostName,line1=Model().Line1,line2=Model().Line2,dock=dock,glow=Overlay.GlowReport()});return;}
+            if(op=="visual_status") {Emit(new {id=id,state=state,controls_visible=BarShown,bounds=new int[]{Left,Top,Width,Height},cursor=CursorSafety.Applied,watchdog_pid=CursorSafety.WatchdogPid,glow_opacity=Overlay.GlowOpacity,takeover_mode=takeover.Mode,record_visuals=recordVisuals,idle_guard_seconds=idleGuardSeconds,task_count=taskItems.Count,thought=latestThought,activity_hwnd=activityHwnd,activity_point=activityX==Int32.MinValue?null:new int[]{activityX,activityY},host_name=hostName,line1=Model().Line1,line2=Model().Line2,dock=dock,glow=Overlay.GlowReport()});return;}
             if(op=="avoid_input") {
                 bool canAvoid=state=="active"&&m.ContainsKey("token")&&Convert.ToString(m["token"])==token;
                 bool moved=false;
@@ -1674,8 +1706,56 @@ namespace Axon {
                 // The glow follows the last window that received an action.
                 // Reading the screen shows it without a pulse.
                 if(activityHwnd!=0)Overlay.GlowTarget(activityHwnd,activityX,activityY,pointed,action!="observe",feedback);
-                RefreshHud();
+                string th=m.ContainsKey("thought")&&m["thought"]!=null?Convert.ToString(m["thought"]).Trim():null;
+                if(!String.IsNullOrEmpty(th)) {
+                    if(th.Length>220)th=th.Substring(0,220)+"…";
+                    latestThought=th;
+                }
+                string lbl=m.ContainsKey("label")&&m["label"]!=null?Convert.ToString(m["label"]).Trim():"";
+                string actNote=lbl.Length>0?(activity+": "+lbl):activity;
+                if(actNote.Length>120)actNote=actNote.Substring(0,120)+"…";
+                Overlay.SetPointerNote(!String.IsNullOrEmpty(th)?latestThought:null,actNote);
+                if(m.ContainsKey("steps")&&m["steps"] is object[])ApplyTaskSteps(m["steps"] as object[]);
+                RefreshHud();SyncAttachments();
                 if(feedback)Overlay.ClickFeedback();
+                return;
+            }
+            if(op=="tasks") {
+                if(m.ContainsKey("host_name"))SetHost(Convert.ToString(m["host_name"]),m.ContainsKey("host_path")?Convert.ToString(m["host_path"]):null);
+                bool clr=m.ContainsKey("clear")&&Convert.ToBoolean(m["clear"]);
+                if(clr) {
+                    ClearTaskUi(false);
+                } else {
+                    if(m.ContainsKey("steps")&&m["steps"] is object[])ApplyTaskSteps(m["steps"] as object[]);
+                    if(m.ContainsKey("thought")&&m["thought"]!=null) {
+                        string t=Convert.ToString(m["thought"]).Trim();
+                        if(t.Length>220)t=t.Substring(0,220)+"…";
+                        latestThought=t;
+                        Overlay.SetPointerNote(latestThought,null);
+                    }
+                    if(taskItems.Count>0&&state!="stopped"&&!captureHidden&&!BarShown)ShowControls(0);
+                    SyncAttachments();
+                }
+                Emit(new {id=id,allowed=true,count=taskItems.Count,thought=latestThought,state=state});
+                return;
+            }
+            if(op=="idle_guard") {
+                if(state=="stopped"||state=="paused") {
+                    Emit(new {id=id,allowed=false,paused=state=="paused",state=state,idle_guard_seconds=idleGuardSeconds,decision=state});
+                    return;
+                }
+                long rNow=Presence.RealEvents;int iMs=Presence.IdleMs;
+                bool busy=idleGuardSeconds>0&&Presence.HooksLive&&rNow>0&&rNow!=approvedRealEvents&&DateTime.UtcNow>=allowGraceUntil&&iMs<idleGuardSeconds*1000;
+                if(!busy) {
+                    Emit(new {id=id,allowed=true,state=state,idle_ms=iMs,idle_guard_seconds=idleGuardSeconds,decision="clear"});
+                    return;
+                }
+                if(pendingGuardId!=null)CancelIdleGuard("replaced");
+                string why=m.ContainsKey("reason")&&m["reason"]!=null?Convert.ToString(m["reason"]).Trim():"";
+                if(why.Length>140)why=why.Substring(0,140)+"…";
+                if(!BarShown&&!captureHidden)ShowControls(0);
+                pendingGuardId=id;
+                OpenGuardBar(why);
                 return;
             }
             if(op=="attach") {
@@ -1729,7 +1809,7 @@ namespace Axon {
             }
             if (op == "shutdown") { normalClose=state=="idle";Close();return; }
             if (op == "end") {
-                ClearGrants(); SetState(state=="stopped"||state=="paused"?state:"idle");DismissControls();
+                ClearGrants(); approvedRealEvents=-1; ClearTaskUi(true); SetState(state=="stopped"||state=="paused"?state:"idle");DismissControls();
                 string nonce=m.ContainsKey("end_nonce")?Convert.ToString(m["end_nonce"]):null;
                 if(NativeStopReceipt.ValidNonce(nonce)){
                     bool exited=WorkersExited(2000),clean=false;
@@ -1742,6 +1822,7 @@ namespace Axon {
             if (op == "capture") {
                 captureHidden=true;
                 if(!captureExcluded || !Overlay.CaptureExcluded) { Overlay.HideImmediate(); CloseMenu(true); HideNow(); }
+                else SyncAttachments();
                 Emit(new {id=id,allowed=true}); return;
             }
             if (op == "capture_end") { captureHidden=false;captureReturn=true;SyncVisibility();captureReturn=false;return; }
@@ -1766,22 +1847,26 @@ namespace Axon {
             }
             if (op == "takeover") {
                 if (m.ContainsKey("host_name")) SetHost(Convert.ToString(m["host_name"]), m.ContainsKey("host_path") ? Convert.ToString(m["host_path"]) : null);
+                int customGuard;
+                if (m.ContainsKey("idle_guard_seconds") && m["idle_guard_seconds"] != null && Int32.TryParse(Convert.ToString(m["idle_guard_seconds"]), out customGuard)) {
+                    SetIdleGuardSeconds(customGuard);
+                }
                 string mode = m.ContainsKey("mode") ? Convert.ToString(m["mode"]) : "status";
                 if (mode == "status") {
                     bool activeAuto = hostManaged || permanentTakeover || Approvals().PermanentTakeover;
-                    Emit(new { id=id, allowed=true, permanent_takeover=permanentTakeover || Approvals().PermanentTakeover, host_managed=hostManaged, auto_approve_active=activeAuto, state=state, decision="status" });
+                    Emit(new { id=id, allowed=true, permanent_takeover=permanentTakeover || Approvals().PermanentTakeover, idle_guard_seconds=idleGuardSeconds, host_managed=hostManaged, auto_approve_active=activeAuto, state=state, decision="status" });
                     return;
                 }
                 if (mode == "disable") {
                     SetPermanentTakeover(false);
-                    Emit(new { id=id, allowed=true, permanent_takeover=false, host_managed=hostManaged, auto_approve_active=hostManaged, state=state, decision="disabled" });
+                    Emit(new { id=id, allowed=true, permanent_takeover=false, idle_guard_seconds=idleGuardSeconds, host_managed=hostManaged, auto_approve_active=hostManaged, state=state, decision="disabled" });
                     return;
                 }
-                if (mode != "enable") { Emit(new { id=id, allowed=false, state=state, decision="bad_mode" }); return; }
-                if (state == "stopped" || state == "paused") { Emit(new { id=id, allowed=false, permanent_takeover=permanentTakeover, state=state, decision="stopped" }); return; }
+                if (mode != "enable") { Emit(new { id=id, allowed=false, idle_guard_seconds=idleGuardSeconds, state=state, decision="bad_mode" }); return; }
+                if (state == "stopped" || state == "paused") { Emit(new { id=id, allowed=false, permanent_takeover=permanentTakeover, idle_guard_seconds=idleGuardSeconds, state=state, decision="stopped" }); return; }
                 if (hostManaged || permanentTakeover || Approvals().PermanentTakeover) {
                     if (!hostManaged && !permanentTakeover) SetPermanentTakeover(true);
-                    Emit(new { id=id, allowed=true, permanent_takeover=permanentTakeover, host_managed=hostManaged, auto_approve_active=true, state=state, decision="already_enabled" });
+                    Emit(new { id=id, allowed=true, permanent_takeover=permanentTakeover, idle_guard_seconds=idleGuardSeconds, host_managed=hostManaged, auto_approve_active=true, state=state, decision="already_enabled" });
                     return;
                 }
                 bool enableTimedOut = false, enableAllowed = false;
@@ -1804,7 +1889,7 @@ namespace Axon {
                 prompting = false; takeover.Reset(Presence.Capture()); RefreshHud();
                 if (state == "stopped") enableAllowed = false;
                 if (enableAllowed) SetPermanentTakeover(true);
-                Emit(new { id=id, allowed=enableAllowed, permanent_takeover=permanentTakeover, host_managed=hostManaged, auto_approve_active=hostManaged || permanentTakeover, state=state, decision=enableAllowed ? "takeover-enabled" : (state == "stopped" ? "stopped" : (enableTimedOut ? "timeout" : "denied")) });
+                Emit(new { id=id, allowed=enableAllowed, permanent_takeover=permanentTakeover, idle_guard_seconds=idleGuardSeconds, host_managed=hostManaged, auto_approve_active=hostManaged || permanentTakeover, state=state, decision=enableAllowed ? "takeover-enabled" : (state == "stopped" ? "stopped" : (enableTimedOut ? "timeout" : "denied")) });
                 return;
             }
             if (op != "prompt") return;
@@ -1940,7 +2025,230 @@ namespace Axon {
             }
             base.WndProc(ref m);
         }
+        void ApplyTaskSteps(object[] raw) {
+            taskItems.Clear();
+            if(raw==null)return;
+            int lim=Math.Min(16,raw.Length);
+            for(int i=0;i<lim;i++) {
+                Dictionary<string,object> d=raw[i] as Dictionary<string,object>;
+                if(d==null||!d.ContainsKey("title")||d["title"]==null)continue;
+                string t=Convert.ToString(d["title"]).Trim();
+                if(t.Length==0)continue;
+                if(t.Length>160)t=t.Substring(0,160)+"…";
+                string st=d.ContainsKey("status")&&d["status"]!=null?Convert.ToString(d["status"]).Trim().ToLowerInvariant():"pending";
+                if(st!="pending"&&st!="in_progress"&&st!="done"&&st!="failed"&&st!="skipped")st="pending";
+                DesktopVisuals.TaskItem it=new DesktopVisuals.TaskItem();it.Title=t;it.Status=st;
+                taskItems.Add(it);
+            }
+        }
+        void ClearTaskUi(bool atOnce) {
+            taskItems.Clear();latestThought="";
+            Overlay.ClearPointerNote();
+            if(taskPanel!=null&&!taskPanel.IsDisposed)taskPanel.Collapse(atOnce);
+            SyncAttachments();
+        }
+        void OpenGuardBar(string why) {
+            if(guardBar==null||guardBar.IsDisposed)guardBar=new GuardBarForm(this);
+            guardBar.Recordable(recordVisuals);
+            guardBar.Open(why);
+            SyncAttachments();
+        }
+        void ResolveIdleGuard(bool allow) {
+            object gid=pendingGuardId;pendingGuardId=null;
+            if(guardBar!=null&&!guardBar.IsDisposed)guardBar.Dismiss(false);
+            if(gid==null) { SyncAttachments(); return; }
+            if(allow&&state!="stopped") {
+                approvedRealEvents=Presence.RealEvents;
+                allowGraceUntil=DateTime.UtcNow.AddMilliseconds(650); // ignore mouse-up jitter from clicking Allow itself
+                SyncAttachments();
+                Emit(new {id=gid,allowed=true,state=state,idle_guard_seconds=idleGuardSeconds,decision="allowed"});
+            } else {
+                if(state=="active")PauseControl("idle_guard");
+                SyncAttachments();
+                Emit(new {id=gid,allowed=false,paused=state=="paused",state=state,idle_guard_seconds=idleGuardSeconds,decision=state=="stopped"?"stopped":"paused"});
+            }
+        }
+        void CancelIdleGuard(string why) {
+            object gid=pendingGuardId;pendingGuardId=null;
+            if(guardBar!=null&&!guardBar.IsDisposed)guardBar.Dismiss(true);
+            if(gid!=null)Emit(new {id=gid,allowed=false,paused=state=="paused",state=state,idle_guard_seconds=idleGuardSeconds,decision=why});
+        }
+        void SyncAttachments() {
+            if(IsDisposed||!IsHandleCreated)return;
+            bool canShow=Visible&&!leaving&&(!captureHidden||(captureExcluded&&Overlay.CaptureExcluded));
+            Rectangle wk=Screen.FromRectangle(Bounds).WorkingArea;
+            bool low=Top+Height/2>wk.Top+wk.Height/2;
+            int gap=(int)Math.Round(6*visualScale),gh=0;
+            if(guardBar!=null&&!guardBar.IsDisposed) {
+                if(!canShow)guardBar.HideForCapture();
+                else { guardBar.RestoreAfterCapture(); gh=guardBar.Place(Left,Top,Bottom,low,gap,visualScale); }
+            }
+            if(taskItems.Count>0&&state!="stopped") {
+                if(taskPanel==null||taskPanel.IsDisposed)taskPanel=new TaskPanelForm(this);
+                taskPanel.Recordable(recordVisuals);
+                taskPanel.SetItems(taskItems,visualScale);
+            }
+            if(taskPanel!=null&&!taskPanel.IsDisposed) {
+                if(!canShow||state=="stopped")taskPanel.HideForCapture();
+                else { taskPanel.RestoreAfterCapture(); taskPanel.Place(Left,Top,Bottom,low,gap,gh>0?gh+gap:0,visualScale); }
+            }
+        }
+        // Always-expanded task checklist under the bar; smooth height tween, click-through.
+        sealed class TaskPanelForm : Form {
+            readonly Guardian owner;
+            readonly List<DesktopVisuals.TaskItem> list=new List<DesktopVisuals.TaskItem>();
+            readonly System.Windows.Forms.Timer anim=new System.Windows.Forms.Timer();
+            float curH,fromH,dstH,zoom=1f;
+            DateTime animAt;bool capHid,rec;
+            internal TaskPanelForm(Guardian o) {
+                owner=o;FormBorderStyle=FormBorderStyle.None;ShowInTaskbar=false;TopMost=true;StartPosition=FormStartPosition.Manual;
+                SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.Opaque,true);
+                anim.Interval=16;anim.Tick+=delegate {Step();};
+            }
+            protected override bool ShowWithoutActivation {get {return true;}}
+            protected override CreateParams CreateParams {get {CreateParams p=base.CreateParams;p.ExStyle|=0x08000080|0x00080000|0x00000020;return p;}}
+            protected override void OnPaint(PaintEventArgs e) {}
+            protected override void OnPaintBackground(PaintEventArgs e) {}
+            internal void Recordable(bool on) {rec=on;if(IsHandleCreated)SetWindowDisplayAffinity(Handle,on?0u:0x11u);}
+            internal void HideForCapture() {capHid=true;if(Visible)Hide();}
+            internal void RestoreAfterCapture() {if(!capHid)return;capHid=false;if(curH>1f||dstH>1f){if(!Visible)Show();Present();}}
+            internal void SetItems(List<DesktopVisuals.TaskItem> src,float sc) {
+                zoom=sc;list.Clear();
+                for(int i=0;i<src.Count;i++){DesktopVisuals.TaskItem c=new DesktopVisuals.TaskItem();c.Title=src[i].Title;c.Status=src[i].Status;list.Add(c);}
+                float next=DesktopVisuals.TaskPanelHeight(list.Count);
+                if(Math.Abs(next-dstH)>.5f) {
+                    fromH=curH;dstH=next;animAt=DateTime.UtcNow;
+                    if(!DesktopVisuals.MotionEnabled){curH=dstH;}else anim.Start();
+                }
+                if(!capHid&&dstH>0&&!Visible) {
+                    Show();SetPropW(Handle,"ComputerUseOverlayWindow",new IntPtr(1));SetWindowDisplayAffinity(Handle,rec?0u:0x11u);
+                }
+                Present();
+            }
+            internal void Collapse(bool atOnce) {
+                list.Clear();
+                if(atOnce||!DesktopVisuals.MotionEnabled||!Visible){curH=dstH=fromH=0;anim.Stop();if(Visible)Hide();return;}
+                fromH=curH;dstH=0;animAt=DateTime.UtcNow;anim.Start();
+            }
+            internal void Place(int barL,int barT,int barB,bool low,int gap,int extra,float sc) {
+                zoom=sc;
+                int w=(int)Math.Round(DesktopVisuals.HudWidth*sc),h=Math.Max(1,(int)Math.Round(Math.Max(curH,1f)*sc));
+                int y=low?(barT-gap-extra-h):(barB+gap+extra);
+                Bounds=new Rectangle(barL,y,w,h);
+                Present();
+            }
+            void Step() {
+                if(IsDisposed){anim.Stop();return;}
+                double t=(DateTime.UtcNow-animAt).TotalMilliseconds/DesktopVisuals.Normal;
+                if(t>=1){curH=dstH;anim.Stop();if(dstH<=.5f){if(Visible)Hide();return;}}
+                else curH=fromH+(dstH-fromH)*DesktopVisuals.EaseOut((float)t);
+                owner.SyncAttachments();
+            }
+            void Present() {
+                if(!IsHandleCreated||capHid||!Visible||curH<2f||list.Count==0)return;
+                int w=Math.Max(1,(int)Math.Round(DesktopVisuals.HudWidth*zoom)),h=Math.Max(2,(int)Math.Round(curH*zoom));
+                try {
+                    using(Bitmap bmp=new Bitmap(w,h,System.Drawing.Imaging.PixelFormat.Format32bppPArgb)) {
+                        using(Graphics g=Graphics.FromImage(bmp)){g.Clear(Color.Transparent);g.ScaleTransform(zoom,zoom);DesktopVisuals.TaskPanel(g,list,curH,SystemInformation.HighContrast);}
+                        Overlay.Present(Handle,bmp,Left,Top,255);
+                    }
+                } catch {}
+            }
+            protected override void Dispose(bool disposing) {if(disposing)anim.Dispose();base.Dispose(disposing);}
+        }
+        // Lightweight non-stealing takeover bar when user moved mouse/typed within idleGuardSeconds.
+        sealed class GuardBarForm : Form {
+            readonly Guardian owner;
+            readonly System.Windows.Forms.Timer anim=new System.Windows.Forms.Timer();
+            string detail="";float curH,fromH,dstH,zoom=1f;
+            int hov,down;DateTime animAt;bool closing,capHid,rec;
+            internal GuardBarForm(Guardian o) {
+                owner=o;FormBorderStyle=FormBorderStyle.None;ShowInTaskbar=false;TopMost=true;StartPosition=FormStartPosition.Manual;
+                SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.Opaque,true);
+                Cursor=Cursors.Default;
+                anim.Interval=16;anim.Tick+=delegate {Step();};
+            }
+            protected override bool ShowWithoutActivation {get {return true;}}
+            protected override CreateParams CreateParams {get {CreateParams p=base.CreateParams;p.ExStyle|=0x08000080|0x00080000;return p;}}
+            protected override void OnPaint(PaintEventArgs e) {}
+            protected override void OnPaintBackground(PaintEventArgs e) {}
+            internal void Recordable(bool on) {rec=on;if(IsHandleCreated)SetWindowDisplayAffinity(Handle,on?0u:0x11u);}
+            internal void HideForCapture() {capHid=true;if(Visible)Hide();}
+            internal void RestoreAfterCapture() {if(!capHid)return;capHid=false;if(dstH>1f&&!closing){if(!Visible)Show();Present();}}
+            internal void Open(string why) {
+                detail=why??"";closing=false;hov=down=0;
+                fromH=curH;dstH=DesktopVisuals.GuardBarHeight;animAt=DateTime.UtcNow;
+                if(!DesktopVisuals.MotionEnabled)curH=dstH;else anim.Start();
+                if(!capHid&&!Visible) {
+                    Show();SetPropW(Handle,"ComputerUseOverlayWindow",new IntPtr(1));SetWindowDisplayAffinity(Handle,rec?0u:0x11u);
+                }
+                Present();
+            }
+            internal void Dismiss(bool atOnce) {
+                if(IsDisposed)return;
+                if(atOnce||!DesktopVisuals.MotionEnabled||!Visible){closing=false;curH=dstH=fromH=0;anim.Stop();if(Visible)Hide();return;}
+                closing=true;fromH=curH;dstH=0;animAt=DateTime.UtcNow;anim.Start();
+            }
+            internal int Place(int barL,int barT,int barB,bool low,int gap,float sc) {
+                zoom=sc;
+                if(curH<1f&&dstH<1f)return 0;
+                int w=(int)Math.Round(DesktopVisuals.HudWidth*sc),h=Math.Max(1,(int)Math.Round(Math.Max(curH,1f)*sc));
+                int y=low?(barT-gap-h):(barB+gap);
+                Bounds=new Rectangle(barL,y,w,h);
+                Present();
+                return h;
+            }
+            void Step() {
+                if(IsDisposed){anim.Stop();return;}
+                double dur=closing?DesktopVisuals.FastLeave:DesktopVisuals.Normal;
+                double t=(DateTime.UtcNow-animAt).TotalMilliseconds/dur;
+                if(t>=1){curH=dstH;anim.Stop();if(closing||dstH<=.5f){closing=false;if(Visible)Hide();}}
+                else curH=fromH+(dstH-fromH)*DesktopVisuals.EaseOut((float)t);
+                owner.SyncAttachments();
+            }
+            int Hit(Point pt) {
+                PointF d=new PointF(pt.X/zoom,pt.Y/zoom);
+                if(DesktopVisuals.GuardPauseRect.Contains((int)d.X,(int)d.Y))return 1;
+                if(DesktopVisuals.GuardAllowRect.Contains((int)d.X,(int)d.Y))return 2;
+                return 0;
+            }
+            protected override void OnMouseMove(MouseEventArgs e) {
+                int h=closing?0:Hit(e.Location);
+                Cursor=h!=0?Cursors.Hand:Cursors.Default;
+                if(h!=hov){hov=h;Present();}
+                base.OnMouseMove(e);
+            }
+            protected override void OnMouseLeave(EventArgs e) {
+                Cursor=Cursors.Default;
+                if(hov!=0||down!=0){hov=0;down=0;Present();}
+                base.OnMouseLeave(e);
+            }
+            protected override void OnMouseDown(MouseEventArgs e) {
+                if(e.Button==MouseButtons.Left&&!closing){int h=Hit(e.Location);if(h!=0){down=h;Present();}}
+                base.OnMouseDown(e);
+            }
+            protected override void OnMouseUp(MouseEventArgs e) {
+                int pressed=down;down=0;
+                int h=closing?0:Hit(e.Location);hov=h;Present();
+                if(pressed!=0&&pressed==h&&!closing)owner.ResolveIdleGuard(pressed==2);
+                base.OnMouseUp(e);
+            }
+            void Present() {
+                if(!IsHandleCreated||capHid||!Visible||curH<2f)return;
+                int w=Math.Max(1,(int)Math.Round(DesktopVisuals.HudWidth*zoom)),h=Math.Max(2,(int)Math.Round(curH*zoom));
+                try {
+                    using(Bitmap bmp=new Bitmap(w,h,System.Drawing.Imaging.PixelFormat.Format32bppPArgb)) {
+                        using(Graphics g=Graphics.FromImage(bmp)){g.Clear(Color.Transparent);g.ScaleTransform(zoom,zoom);DesktopVisuals.GuardBar(g,detail,curH,hov,down,SystemInformation.HighContrast);}
+                        Overlay.Present(Handle,bmp,Left,Top,255);
+                    }
+                } catch {}
+            }
+            protected override void Dispose(bool disposing) {if(disposing)anim.Dispose();base.Dispose(disposing);}
+        }
         protected override void OnClosed(EventArgs e) {
+            CancelIdleGuard("closed");
+            if(taskPanel!=null&&!taskPanel.IsDisposed)taskPanel.Dispose();
+            if(guardBar!=null&&!guardBar.IsDisposed)guardBar.Dispose();
             if (registered) UnregisterHotKey(Handle,1);
             if (pauseRegistered) UnregisterHotKey(Handle,2);
             LiquidGlassPackageClient.Close();motion.Dispose();

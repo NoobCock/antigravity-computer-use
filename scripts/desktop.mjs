@@ -280,6 +280,6 @@ export async function main(){
     // Preserve an old adapter's stop during migration, before that process exits.
     if(previous.state==='stopped')persistStopLatch(path.join(dataDir(),'emergency.stop'),{unconfirmed:previous.control_reason==='guardian_stop_unconfirmed'});
   }
-  const result=await request(session,command,args,100000,policy.permission_mode);printReply(result);if(!result.ok)process.exitCode=1;
+  const result=await request(session,command,args,605000,policy.permission_mode);printReply(result);if(!result.ok)process.exitCode=1;
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url))main().catch(async error=>{printReply(await recordedFailureReply(error));process.exitCode=1;});

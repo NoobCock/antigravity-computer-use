@@ -89,8 +89,7 @@ Open Paint, draw a red circle in the middle, save it to my Desktop as circle.png
   </picture>
 </p>
 
-A soft glow outlines the window it is working in, and a small bar says what it
-is doing right now.
+A soft glow outlines the window it is working in, the top widget stays expanded with the live step-by-step task checklist, and a single-line tag beside the cursor alternates between the model's latest thought and current action.
 
 <p align="center">
   <img src="docs/media/bar-states.png" width="440" alt="Three states of the control bar: Antigravity is working, Waiting for your answer, and Stopped because you pressed Esc.">

@@ -105,7 +105,7 @@ export async function serveDesktop({directory=dataDir(),runtime,idlePolicy='shut
   const server=net.createServer(socket=>{
     socket.setEncoding('utf8');
     sockets.add(socket);let buffer='',received=false,executing=false,finished=false,stopOnDisconnect=true,ticket;
-    socket.setTimeout(105000,()=>socket.destroy());
+    socket.setTimeout(610000,()=>socket.destroy());
     socket.on('error',()=>{});
     socket.on('close',()=>{sockets.delete(socket);if(executing&&!finished&&stopOnDisconnect)runtime.stop().catch(()=>{});});
     socket.on('data',chunk=>{
@@ -121,7 +121,7 @@ export async function serveDesktop({directory=dataDir(),runtime,idlePolicy='shut
         // Discovery sends no desktop input and changes no grants. Losing its
         // client must not latch emergency Stop on an otherwise active task.
         // Observations can open permission dialogs, so they still cancel.
-        stopOnDisconnect=!['computer_apps','computer_status','computer_pause','computer_resume'].includes(name);
+        stopOnDisconnect=!['computer_apps','computer_status','computer_pause','computer_resume','computer_tasks'].includes(name);
         // A replacement starts passively under the updater's installation lock.
         // No task may acquire control until health verification and unlock.
         if(fs.existsSync(path.join(path.dirname(directory),'update-switching.json'))&&!['computer_status','computer_stop','computer_shutdown','computer_prepare_update'].includes(name))throw Object.assign(Error('Installation update is in progress; no desktop input was accepted.'),{code:'update_in_progress'});
@@ -189,8 +189,8 @@ export async function serveDesktop({directory=dataDir(),runtime,idlePolicy='shut
         }
         if(!control){busy=true;executing=true;}
         try{
-          if(coordinator&&!['computer_status','computer_apps','computer_stop','computer_pause','computer_controls','computer_end','computer_takeover'].includes(name))await coordinator.ensure();
-          if(!['computer_status','computer_apps','computer_controls','computer_stop','computer_pause','computer_takeover'].includes(name))runtime.markActivity?.();
+          if(coordinator&&!['computer_status','computer_apps','computer_stop','computer_pause','computer_tasks','computer_controls','computer_end','computer_takeover'].includes(name))await coordinator.ensure();
+          if(!['computer_status','computer_apps','computer_controls','computer_stop','computer_pause','computer_tasks','computer_takeover'].includes(name))runtime.markActivity?.();
           if(name==='computer_ready')await runtime.redeemCaller?.(request.caller_nonce);
           const raw=await call(runtime,name,request.args||{});
           if(coordinator&&name==='computer_end'&&raw.ended===true)await coordinator.release();

@@ -101,6 +101,32 @@ export function savedPermanentTakeover(preferencesFile,approvalsFile){
   try{if(JSON.parse(fs.readFileSync(approvalsFile,'utf8').replace(/^\uFEFF/,'')).permanent_takeover===true)return true;}catch{}
   return false;
 }
+export function savedIdleGuardSeconds(preferencesFile,fallback=10){
+  try{const v=JSON.parse(fs.readFileSync(preferencesFile,'utf8').replace(/^\uFEFF/,'')).idle_guard_seconds;if(Number.isInteger(v)&&v>=0&&v<=30)return v;}catch{}
+  return fallback;
+}
+export function normalizeTaskSteps(steps,items){
+  const out=[];
+  if(Array.isArray(steps)){
+    for(const raw of steps.slice(0,16)){
+      if(!raw||typeof raw!=='object')continue;
+      const title=String(raw.title??'').trim().slice(0,160);if(!title)continue;
+      const s=String(raw.status??'pending').trim().toLowerCase();
+      out.push({title,status:['pending','in_progress','done','failed','skipped'].includes(s)?s:'pending'});
+    }
+  }
+  if(Array.isArray(items)){
+    for(const entry of items){
+      if(out.length>=16)break;
+      const txt=String(entry??'').trim();if(!txt)continue;
+      const m=/^(pending|in_progress|done|failed|skipped)\s*[:\-]\s*(.+)$/i.exec(txt);
+      const status=m?m[1].toLowerCase():'pending';
+      const title=(m?m[2]:txt).trim().slice(0,160);
+      if(title)out.push({title,status});
+    }
+  }
+  return out;
+}
 export function appKey(w,platform=process.platform){return `${w.pid}:${w.started}:${executableKey(w.path,platform)}`;}
 export function requireObservation(map,id,hwnd,now=Date.now(),monoNow=performance.now()){
   const frame=map.get(id);map.delete(id);
@@ -316,19 +342,43 @@ export class Runtime {
   isPermanentTakeover(){
     return this.guardian?.permanentTakeover===true||savedPermanentTakeover(path.join(dataDir(),'control-preferences.json'),path.join(dataDir(),'guardian-approvals.json'));
   }
-  async takeover({mode='status',reason}={}){
+  idleGuardSeconds(){
+    return Number.isInteger(this.guardian?.idleGuardSeconds)?this.guardian.idleGuardSeconds:savedIdleGuardSeconds(path.join(dataDir(),'control-preferences.json'),10);
+  }
+  async takeover({mode='status',reason,idle_guard_seconds}={}){
     if(!['status','enable','disable'].includes(mode))fail('bad_arguments','Use takeover mode status, enable or disable.');
+    if(idle_guard_seconds!==undefined&&(!Number.isInteger(idle_guard_seconds)||idle_guard_seconds<0||idle_guard_seconds>30))
+      fail('bad_arguments','idle_guard_seconds must be an integer from 0 to 30 (5 to 30 s recommended).');
     if(mode==='enable'){
       if(this.recoveredTask)fail('recovered_task_requires_end','End or inspect the recovered task before enabling permanent takeover.');
       await this.showControls();
     }
-    const reply=await this.guardian.request({op:'takeover',mode,...(reason?{reason:String(reason).slice(0,500)}:{}),...Runtime.prototype.hostLabel.call(this)});
+    const reply=await this.guardian.request({op:'takeover',mode,...(idle_guard_seconds!==undefined?{idle_guard_seconds}:{}),...(reason?{reason:String(reason).slice(0,500)}:{}),...Runtime.prototype.hostLabel.call(this)});
     if(typeof reply.permanent_takeover==='boolean')this.guardian.permanentTakeover=reply.permanent_takeover;
+    if(Number.isInteger(reply.idle_guard_seconds))this.guardian.idleGuardSeconds=reply.idle_guard_seconds;
+    else if(idle_guard_seconds!==undefined)this.guardian.idleGuardSeconds=idle_guard_seconds;
     if(mode==='enable'&&!reply.allowed){
       fail(reply.decision==='timeout'?'approval_timeout':reply.decision==='stopped'?'control_stopped':'permission_denied',
         reply.decision==='timeout'?'Permanent takeover confirmation timed out.':reply.decision==='stopped'?'Control is stopped.':'The human declined permanent takeover.');
     }
-    return {mode,allowed:reply.allowed!==false,permanent_takeover:reply.permanent_takeover===true,permission_mode:this.permissionMode,host_managed:this.permissionMode==='host-managed',auto_approve_active:reply.auto_approve_active===true||this.permissionMode==='host-managed'||reply.permanent_takeover===true,decision:reply.decision||mode,state:reply.state??this.state};
+    return {mode,allowed:reply.allowed!==false,permanent_takeover:reply.permanent_takeover===true,idle_guard_seconds:Runtime.prototype.idleGuardSeconds.call(this),permission_mode:this.permissionMode,host_managed:this.permissionMode==='host-managed',auto_approve_active:reply.auto_approve_active===true||this.permissionMode==='host-managed'||reply.permanent_takeover===true,decision:reply.decision||mode,state:reply.state??this.state};
+  }
+  async tasks({steps,item,thought,clear=false}={}){
+    if(this.state==='stopped')fail('control_stopped','Control is stopped; start a new task with ready before updating tasks.');
+    this.currentTasks??=[];this.latestThought??='';
+    if(clear===true){
+      this.currentTasks=[];this.latestThought='';
+      if(this.guardian?.capabilities?.task_hud===true)await this.guardian.request({op:'tasks',clear:true,...Runtime.prototype.hostLabel.call(this)});
+      else this.guardian?.send?.({op:'tasks',clear:true,...Runtime.prototype.hostLabel.call(this)});
+      return {updated:true,cleared:true,count:0,steps:[],thought:'',state:this.state};
+    }
+    const hasSteps=Array.isArray(steps)||Array.isArray(item);
+    if(hasSteps)this.currentTasks=normalizeTaskSteps(steps,item);
+    if(typeof thought==='string')this.latestThought=thought.trim().slice(0,220);
+    const msg={op:'tasks',...(hasSteps?{steps:this.currentTasks}:{}),...(typeof thought==='string'?{thought:this.latestThought}:{}),...Runtime.prototype.hostLabel.call(this)};
+    if(this.guardian?.capabilities?.task_hud===true)await this.guardian.request(msg);
+    else this.guardian?.send?.(msg);
+    return {updated:true,count:this.currentTasks.length,steps:this.currentTasks,thought:this.latestThought,state:this.state};
   }
   bindSession(handle){
     const sessions=(this.conversationGrants??=new Map());const seen=(this.conversationSeen??=new Map());
@@ -627,6 +677,11 @@ export class Runtime {
   }
   async observe(args){
     const w=await this.grant(Number(args.hwnd),args.reason,{observationOnly:true});this.check();
+    if(typeof args.thought==='string'||Array.isArray(args.tasks)){
+      if(Array.isArray(args.tasks))this.currentTasks=normalizeTaskSteps(args.tasks);
+      if(typeof args.thought==='string'&&args.thought.trim())this.latestThought=args.thought.trim().slice(0,220);
+      this.guardian.send({op:'tasks',...(Array.isArray(args.tasks)?{steps:this.currentTasks}:{}),...(typeof args.thought==='string'?{thought:this.latestThought}:{}),...Runtime.prototype.hostLabel.call(this)});
+    }
     const generation=this.generation;
     const workerEpoch=this.driver.epoch;
     if(args.settle_ms){
@@ -758,9 +813,11 @@ export class Runtime {
       if(op==='fit_window'||op==='resize_window')this.frames.clear();
     }
     const generation=this.generation;
+    if(Array.isArray(args.tasks))this.currentTasks=normalizeTaskSteps(args.tasks);
+    if(typeof args.thought==='string'&&args.thought.trim())this.latestThought=args.thought.trim().slice(0,220);
     const payload={...args,...this.stamp(),mode:'take',__risk:args.risk==='routine'?'routine':'sensitive'};
     let hudRegion,priorImage;
-    delete payload.risk;delete payload.reason;delete payload.observation_id;delete payload.observe;
+    delete payload.risk;delete payload.reason;delete payload.observation_id;delete payload.observe;delete payload.thought;delete payload.tasks;
     if(w){
       payload.hwnd=Number(w.hwnd);payload.__pid=w.pid;payload.__started=w.started;
       if(!['focus','fit_window','resize_window','close_window'].includes(op)){
@@ -827,7 +884,24 @@ export class Runtime {
       if(!answer.allowed)fail(answer.decision==='timeout'?'approval_timeout':'permission_denied',answer.decision==='timeout'?'Sensitive operation approval timed out.':'Human denied the sensitive operation.');payload.__permit=answer.permit;
     }
     this.check();if(generation!==this.generation)fail('control_changed','Control state changed; observe again.');
-    if(w&&appKey(await this.app(w.hwnd))!==appKey(w))fail('identity_changed','Approved process identity changed.');
+    if(this.guardian?.capabilities?.idle_guard===true){
+      const guard=await this.guardian.request({op:'idle_guard',action:op,reason:String(args.thought||args.reason||preview.label||op).slice(0,180)});
+      if(!guard?.allowed){
+        if(guard?.paused||this.state==='paused'){
+          this.state='paused';this.lastControlReason='idle_guard_paused';
+          const err=new HostError('control_inactive','The human was actively using the computer and chose Pause on the takeover bar. Service, task_token and app approvals stay active; wait for the human to click Play or ask to resume, then take a fresh snapshot.',null);
+          err.paused=true;throw err;
+        }
+        this.check();
+        fail('control_inactive','Takeover was not confirmed while the human was active.');
+      }
+      this.deadline=Math.max(this.deadline||0,Date.now()+contract.session_ms);
+    }
+    if(w){
+      const cur=await this.app(w.hwnd);
+      if(appKey(cur)!==appKey(w))fail('identity_changed','Approved process identity changed.');
+      if(priorImage&&JSON.stringify(priorImage.window||priorImage.source)!==JSON.stringify(cur.rect))fail('window_moved','Window moved while waiting for takeover. Observe again.');
+    }
     const result=await this.sessions.withInput(op,{hwnd:w?.hwnd,title:w?.title},async()=>{
       this.check();if(generation!==this.generation)fail('control_changed','Cancelled before execution.');
       if(Date.now()>=this.deadline||this.remaining<=0)fail('session_limit','Session expired or action budget exhausted. Renew the task (end, then ready) and continue from a fresh observation.');
@@ -841,7 +915,8 @@ export class Runtime {
       this.remaining--;
       // The target window rides along for the control bar and a per-window
       // glow; native accepts it only for an approved app.
-      this.guardian.send({op:'activity',action:op,...(w?{hwnd:Number(w.hwnd)}:{}),...Runtime.prototype.glowTarget.call(this,w),...Runtime.prototype.hostLabel.call(this)});
+      const thoughtNote=(typeof args.thought==='string'&&args.thought.trim()?args.thought.trim():(this.latestThought||String(args.reason||'').trim())).slice(0,220);
+      this.guardian.send({op:'activity',action:op,...(w?{hwnd:Number(w.hwnd)}:{}),...(thoughtNote?{thought:thoughtNote}:{}),...(preview?.label?{label:String(preview.label).slice(0,80)}:{}),...(Array.isArray(args.tasks)?{steps:this.currentTasks}:{}),...Runtime.prototype.glowTarget.call(this,w),...Runtime.prototype.hostLabel.call(this)});
       const result=(await this.driver.call(op,payload,actionDeadline(op,payload))).result;
       // Where the action landed, in screen pixels, so the glow's bright part
       // can ease towards it even when the real pointer did not move.
@@ -986,7 +1061,7 @@ export class Runtime {
   }
   async finish(options={}){
     if(this.finishing)return this.finishing;
-    this.generation++;this.frames.clear();this.grants.clear();this.token='';this.sessionExpired=false;
+    this.generation++;this.frames.clear();this.grants.clear();this.token='';this.sessionExpired=false;this.currentTasks=[];this.latestThought='';
     this.finishing=Promise.resolve().then(()=>Runtime.prototype.finishTransaction.call(this,options));
     try{return await this.finishing;}finally{this.finishing=null;}
   }
@@ -1188,7 +1263,7 @@ export class Runtime {
     this.callerHost=null;
     if(this.stopping)return this.stopping;
     const priorUnconfirmed=this.lastControlReason==='guardian_stop_unconfirmed';
-    this.generation++;this.frames.clear();this.grants.clear();this.state='stopped';this.lastControlReason='requested_stop';
+    this.generation++;this.frames.clear();this.grants.clear();this.currentTasks=[];this.latestThought='';this.state='stopped';this.lastControlReason='requested_stop';
     const work=Promise.resolve().then(()=>this.stopTransaction(priorUnconfirmed));this.stopping=work;
     try{return await work;}finally{if(this.stopping===work)this.stopping=null;}
   }
@@ -1256,6 +1331,6 @@ export class Runtime {
     }
     return {task_age_ms:open&&this.taskOpenedAt?Math.max(0,Math.round(now-this.taskOpenedAt)):null,last_activity_ms_ago:open?idle:null,actions_used:this.token&&Number.isFinite(this.remaining)?Math.max(0,contract.action_budget-this.remaining):0,actions_limit:contract.action_budget,held_resources:held,task_origin:!open?'none':recovered?'previous_controller':'this_controller',controller_uptime_ms:Math.round(process.uptime()*1000),task_liveness:liveness,task_liveness_rule:rule};
   }
-  status(){return {...Runtime.prototype.taskInfo.call(this),state:this.state,task_open:this.taskOpen===true,recovered_task:this.recoveredTask===true,remaining_actions:this.remaining,approved_apps:[...this.grants.values()].map(w=>({pid:w.pid,path:w.path,tier:w.tier??accessTier(w,Runtime.prototype.callerPolicy.call(this))})),runtime:nativePlatform().runtime,build_version:VERSION,build_id:BUILD_ID,private_data_storage:this.privateDataStorage,real_cursor:true,custom_cursor:this.guardian.customCursor??null,permission_mode:this.permissionMode,permanent_takeover:Runtime.prototype.isPermanentTakeover.call(this),...(this.approvalsSaved===false?{approvals_saved:false}:{}),takeover_mode:this.guardian.takeoverMode||savedTakeoverMode(path.join(dataDir(),'control-preferences.json'),this.takeoverMode),control_reason:this.lastControlReason,...(this.state==='paused'?{paused:true,restart_required:false}:{}),...(this.state==='stopped'&&HUMAN_STOP_REASONS.has(this.lastControlReason)?{stopped_by_human:true}:{}),...Runtime.prototype.callerReport.call(this)};}
+  status(){return {...Runtime.prototype.taskInfo.call(this),state:this.state,task_open:this.taskOpen===true,recovered_task:this.recoveredTask===true,remaining_actions:this.remaining,approved_apps:[...this.grants.values()].map(w=>({pid:w.pid,path:w.path,tier:w.tier??accessTier(w,Runtime.prototype.callerPolicy.call(this))})),runtime:nativePlatform().runtime,build_version:VERSION,build_id:BUILD_ID,private_data_storage:this.privateDataStorage,real_cursor:true,custom_cursor:this.guardian.customCursor??null,permission_mode:this.permissionMode,permanent_takeover:Runtime.prototype.isPermanentTakeover.call(this),idle_guard_seconds:Runtime.prototype.idleGuardSeconds.call(this),...(this.currentTasks?.length?{tasks:this.currentTasks}:{}),...(this.latestThought?{thought:this.latestThought}:{}),...(this.approvalsSaved===false?{approvals_saved:false}:{}),takeover_mode:this.guardian.takeoverMode||savedTakeoverMode(path.join(dataDir(),'control-preferences.json'),this.takeoverMode),control_reason:this.lastControlReason,...(this.state==='paused'?{paused:true,restart_required:false}:{}),...(this.state==='stopped'&&HUMAN_STOP_REASONS.has(this.lastControlReason)?{stopped_by_human:true}:{}),...Runtime.prototype.callerReport.call(this)};}
   async close(){const normal=this.state==='idle';if(!normal)await this.stop();else await this.driver.abort?.();await this.guardian.close({normal});this.sessions.close();}
 }
