@@ -430,14 +430,65 @@ namespace Axon {
             g.DrawImage(bodyPicture,new RectangleF(bx,bandTop,bw,bandH),new RectangleF(split*k,top*k,(buttonsTo-split)*k,(bottom-top)*k),GraphicsUnit.Pixel);
         }
         internal sealed class TaskItem {
-            internal string Title="",Status="pending";
+            internal string Title="",Detail="",Status="pending";
         }
-        internal const int MaxVisibleTasks=6,GuardBarHeight=52;
+        internal const int TaskPanelWidth=480,MaxVisibleTasks=8,GuardBarHeight=52;
         internal static Rectangle GuardPauseRect {get {return new Rectangle(282,9,70,34);}}
         internal static Rectangle GuardAllowRect {get {return new Rectangle(358,9,70,34);}}
+        static void SplitTaskText(TaskItem it,bool isFocus,string liveSub,out string head,out string sub) {
+            string raw=(it.Title??"").Trim();head=raw;sub=(it.Detail??"").Trim();
+            if(sub.Length==0) {
+                string[] seps=new string[]{" — "," | "," —","— "," - "};
+                for(int i=0;i<seps.Length;i++) {
+                    int at=raw.IndexOf(seps[i],StringComparison.Ordinal);
+                    if(at>2&&at+seps[i].Length<raw.Length) {
+                        head=raw.Substring(0,at).Trim();
+                        sub=raw.Substring(at+seps[i].Length).Trim();
+                        break;
+                    }
+                }
+            }
+            if(sub.Length==0&&head.Length>34&&(isFocus||it.Status=="pending")) {
+                int cut=Math.Min(34,head.Length-4);
+                for(int k=cut;k>=18;k--) {
+                    char c=head[k];
+                    if(c==' '||c=='，'||c=='、'||c==','||c==':'||c=='：'||c=='/') { cut=k+1; break; }
+                }
+                sub=head.Substring(cut).Trim();
+                head=head.Substring(0,cut).Trim();
+            }
+            if(isFocus&&!String.IsNullOrEmpty(liveSub)) {
+                string lv=liveSub.Trim();
+                if(lv.Length>0&&!String.Equals(lv,head,StringComparison.OrdinalIgnoreCase)&&!String.Equals(lv,sub,StringComparison.OrdinalIgnoreCase)) {
+                    sub=sub.Length>0?(sub+" · "+lv):lv;
+                }
+            }
+        }
+        static void WindowTasks(System.Collections.Generic.List<TaskItem> items,out int focusIdx,out int start,out int vis,out int done) {
+            done=0;focusIdx=-1;
+            for(int i=0;i<items.Count;i++) {
+                if(items[i].Status=="done"||items[i].Status=="skipped")done++;
+                if(focusIdx<0&&items[i].Status=="in_progress")focusIdx=i;
+            }
+            if(focusIdx<0)for(int i=0;i<items.Count;i++)if(items[i].Status!="done"&&items[i].Status!="skipped"){focusIdx=i;break;}
+            if(focusIdx<0)focusIdx=items.Count-1;
+            vis=Math.Min(MaxVisibleTasks,items.Count);
+            start=Math.Max(0,Math.Min(items.Count-vis,focusIdx-vis/2));
+        }
         internal static float TaskPanelHeight(int count) {
             int n=Math.Min(MaxVisibleTasks,count);
             return n<=0?0f:26f+n*26f+6f;
+        }
+        internal static float TaskPanelHeight(System.Collections.Generic.List<TaskItem> items,string liveSub) {
+            if(items==null||items.Count==0)return 0f;
+            int focusIdx,start,vis,done;WindowTasks(items,out focusIdx,out start,out vis,out done);
+            float y=26f;
+            for(int r=0;r<vis;r++) {
+                int idx=start+r;string hd,sb;
+                SplitTaskText(items[idx],idx==focusIdx&&items[idx].Status=="in_progress",liveSub,out hd,out sb);
+                y+=sb.Length>0?40f:25f;
+            }
+            return y+6f;
         }
         static void TaskGlyph(Graphics g,string st,float x,float y,Color c) {
             using(Pen p=new Pen(c,1.5f)) {
@@ -454,41 +505,45 @@ namespace Axon {
                 }
             }
         }
-        internal static void TaskPanel(Graphics g,System.Collections.Generic.List<TaskItem> items,float h,bool contrast) {
+        internal static void TaskPanel(Graphics g,System.Collections.Generic.List<TaskItem> items,float h,bool contrast,string liveSub=null) {
             if(h<4f||items==null||items.Count==0)return;
             g.SmoothingMode=SmoothingMode.AntiAlias;g.PixelOffsetMode=PixelOffsetMode.HighQuality;g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
             Color bg=contrast?SystemColors.Window:InkSurface,fg=contrast?SystemColors.WindowText:PaperText,sub=contrast?SystemColors.WindowText:Mist,dim=contrast?SystemColors.WindowText:Rest;
-            RectangleF box=new RectangleF(0,0,HudWidth,h);
+            float pw=TaskPanelWidth;
+            RectangleF box=new RectangleF(0,0,pw,h);
             var clip=g.Save();
             using(GraphicsPath shape=Overlay.RoundRect(box,14f)) {
                 g.SetClip(shape); // scissor test before raster, classic 64k intro discipline
                 using(SolidBrush fill=new SolidBrush(bg))g.FillPath(fill,shape);
             }
-            int done=0,focusIdx=-1;
-            for(int i=0;i<items.Count;i++) {
-                if(items[i].Status=="done")done++;
-                if(focusIdx<0&&items[i].Status=="in_progress")focusIdx=i;
-            }
-            if(focusIdx<0)for(int i=0;i<items.Count;i++)if(items[i].Status!="done"&&items[i].Status!="skipped"){focusIdx=i;break;}
-            if(focusIdx<0)focusIdx=items.Count-1;
-            int vis=Math.Min(MaxVisibleTasks,items.Count);
-            int start=Math.Max(0,Math.Min(items.Count-vis,focusIdx-vis/2));
-            using(Font head=Face(11.5f,true))using(Font cnt=Face(11f,false))using(Font rowF=Face(12f,false))using(Font actF=Face(12f,true)) {
+            int focusIdx,start,vis,done;WindowTasks(items,out focusIdx,out start,out vis,out done);
+            using(Font head=Face(11.5f,true))using(Font cnt=Face(11f,false))using(Font rowF=Face(12f,false))using(Font actF=Face(12f,true))using(Font subF=Face(10.8f,false)) {
                 Text(g,"Tasks",head,sub,new RectangleF(14,4,160,18));
-                Text(g,done+"/"+items.Count,cnt,sub,new RectangleF(HudWidth-94,4,80,18),true);
-                using(Pen rule=new Pen(contrast?fg:Color.FromArgb(28,255,255,255),1))g.DrawLine(rule,12,24.5f,HudWidth-12,24.5f);
+                Text(g,done+"/"+items.Count,cnt,sub,new RectangleF(pw-94,4,80,18),true);
+                using(Pen rule=new Pen(contrast?fg:Color.FromArgb(28,255,255,255),1))g.DrawLine(rule,12,24.5f,pw-12,24.5f);
+                float ry=26f;
                 for(int r=0;r<vis;r++) {
-                    TaskItem it=items[start+r];
-                    float ry=26f+r*26f;
+                    int idx=start+r;
+                    TaskItem it=items[idx];
                     bool cur=it.Status=="in_progress",ok=it.Status=="done",err=it.Status=="failed";
+                    string hd,sb;
+                    SplitTaskText(it,idx==focusIdx&&cur,liveSub,out hd,out sb);
                     Color ic=contrast?fg:ok?Mint:cur?Violet:err?Rose:dim;
                     Color tc=contrast?fg:cur?fg:err?Rose:ok?sub:dim;
-                    TaskGlyph(g,it.Status,13f,ry+5f,ic);
-                    Text(g,it.Title,cur?actF:rowF,tc,new RectangleF(34,ry,HudWidth-48,26));
+                    Color sc=contrast?fg:cur?sub:dim;
+                    TaskGlyph(g,it.Status,13f,ry+4.5f,ic);
+                    if(sb.Length>0) {
+                        Text(g,hd,cur?actF:rowF,tc,new RectangleF(34,ry+1f,pw-46,20));
+                        Text(g,sb,subF,sc,new RectangleF(34,ry+19.5f,pw-46,18));
+                        ry+=40f;
+                    } else {
+                        Text(g,hd,cur?actF:rowF,tc,new RectangleF(34,ry,pw-46,25));
+                        ry+=25f;
+                    }
                 }
             }
             g.Restore(clip);
-            using(GraphicsPath edge=Overlay.RoundRect(new RectangleF(.5f,.5f,HudWidth-1,Math.Max(2f,h-1)),13.5f))
+            using(GraphicsPath edge=Overlay.RoundRect(new RectangleF(.5f,.5f,pw-1,Math.Max(2f,h-1)),13.5f))
             using(Pen border=new Pen(contrast?fg:Color.FromArgb(41,255,255,255),contrast?2:1))g.DrawPath(border,edge);
         }
         internal static void GuardBar(Graphics g,string detail,float h,int hover,int pressed,bool contrast) {
@@ -900,18 +955,18 @@ namespace Axon {
             {
                 var sampleTasks=new System.Collections.Generic.List<TaskItem>();
                 string[][] rows={
-                    new string[]{"done","Open Paint and inspect canvas"},
-                    new string[]{"in_progress","Select red brush, set stroke width"},
-                    new string[]{"pending","Draw circle and save to Desktop"}
+                    new string[]{"done","Click 'File' menu — open project options"},
+                    new string[]{"in_progress","Click 'Export -> PNG' — open output save dialog"},
+                    new string[]{"pending","Type filename and click 'Save' — write PNG to disk"}
                 };
                 for(int i=0;i<rows.Length;i++){TaskItem t=new TaskItem();t.Status=rows[i][0];t.Title=rows[i][1];sampleTasks.Add(t);}
-                float th=TaskPanelHeight(sampleTasks.Count);
-                using(Bitmap img=new Bitmap(HudWidth*2,(int)((th+GuardBarHeight+24)*2),PixelFormat.Format32bppArgb)) {
+                float th=TaskPanelHeight(sampleTasks,"Clicking MenuItem 'PNG'");
+                using(Bitmap img=new Bitmap(TaskPanelWidth*2,(int)((th+GuardBarHeight+24)*2),PixelFormat.Format32bppArgb)) {
                     using(Graphics g=Graphics.FromImage(img)) {
                         g.Clear(Color.FromArgb(31,33,40));g.ScaleTransform(2,2);
-                        GuardBar(g,"Select red brush -> click palette",GuardBarHeight,2,0,false);
+                        GuardBar(g,"Click 'Export -> PNG' — open output save dialog",GuardBarHeight,2,0,false);
                         g.TranslateTransform(0,GuardBarHeight+8);
-                        TaskPanel(g,sampleTasks,th,false);
+                        TaskPanel(g,sampleTasks,th,false,"Clicking MenuItem 'PNG'");
                     }
                     img.Save(Path.Combine(directory,"task-and-guard.png"),ImageFormat.Png);
                 }

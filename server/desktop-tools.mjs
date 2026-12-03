@@ -6,9 +6,9 @@ const nodeCount={...num,minimum:1,maximum:500};
 const settle={...num,minimum:0,maximum:2000};
 const selectorText={type:'string',minLength:1,maxLength:1000};
 const thoughtField={type:'string',maxLength:240};
-const taskStepSchema={type:'object',properties:{title:{type:'string',minLength:1,maxLength:160},status:{type:'string',enum:['pending','in_progress','done','failed','skipped']}},required:['title'],additionalProperties:false};
-const taskArraySchema={type:'array',minItems:1,maxItems:16,items:taskStepSchema};
-const taskItemArray={type:'array',minItems:1,maxItems:16,items:{type:'string',minLength:1,maxLength:180}};
+const taskStepSchema={type:'object',properties:{title:{type:'string',minLength:1,maxLength:200},detail:{type:'string',maxLength:160},status:{type:'string',enum:['pending','in_progress','done','failed','skipped']}},required:['title'],additionalProperties:false};
+const taskArraySchema={type:'array',minItems:1,maxItems:24,items:taskStepSchema};
+const taskItemArray={type:'array',minItems:1,maxItems:24,items:{type:'string',minLength:1,maxLength:220}};
 const hudFields={thought:thoughtField,tasks:taskArraySchema,item:taskItemArray};
 const target={hwnd:num,observation_id:str,index:num,name:selectorText,role:selectorText,automation_id:selectorText,x:num,y:num,risk:{type:'string',enum:['routine','sensitive'],default:'sensitive'},reason:str,...hudFields,observe:{type:'object',properties:{with_image:bool,query:str,max_nodes:nodeCount,settle_ms:settle},additionalProperties:false}};
 const tool=(name,description,properties={},required=[])=>({name,description,inputSchema:{type:'object',properties,required,additionalProperties:false}});
@@ -43,7 +43,7 @@ export const TOOLS=[
  tool('computer_feedback','Record an agent-observed concern as bounded, unverified local metadata. Automatic GitHub submission requires the installation reporting preference and authentication. No free text, screenshots, paths or task content are accepted.',{category:{type:'string',enum:['cursor_visual','focus','observation','workflow','performance','missing_capability','unexpected_pause','other']},operation:{type:'string',enum:['observe','click','type','scroll','drag','keyboard','launch','wait','update','other']},evidence:{type:'string',enum:['suspected','observed','reproduced']}},['category','operation','evidence']),
  tool('computer_end','Finish normally; no Antigravity restart needed.'),
  tool('computer_controls','Explicitly show local controls so the human has Stop. Showing controls never grants an app or sends input.'),
- tool('computer_tasks','Update the top widget task checklist (always expanded until task end) and the pointer thought summary. Pass repeatable --item "status:title" (status: pending, in_progress, done, failed, skipped) or JSON --steps, plus --thought "what happened / what is next".',{steps:taskArraySchema,item:taskItemArray,thought:thoughtField,clear:bool}),
+ tool('computer_tasks','Update the top widget task checklist (always expanded until task end) and pointer summary. Pass 4-12 concrete action-level --item "status:Click/Type [exact control] — [purpose]" steps (status: pending, in_progress, done, failed, skipped) plus --thought "[last outcome] -> [next target & why]".',{steps:taskArraySchema,item:taskItemArray,thought:thoughtField,clear:bool}),
  tool('computer_takeover','Check, enable (with one local human confirmation), disable permanent takeover, or set --idle-guard-seconds (5-30 s, default 10; 0 turns off) so LLM asks on the bar before grabbing the mouse if the user moved mouse/typed recently.',{mode:{type:'string',enum:['status','enable','disable']},idle_guard_seconds:{type:'integer',minimum:0,maximum:30},reason:str}),
  tool('computer_ready','Start a task: check readiness, reveal local controls once, and populate the live HUD task checklist via repeatable --item "status:title" and --thought. Pass session_handle from your previous ready in this conversation so approved apps are not asked again; omit it in a new conversation.',{session_handle:{type:'string',maxLength:64},...hudFields}),
  tool('computer_pause','Pause active desktop control in place without stopping the service, ending the task or revoking app approvals. Releases held inputs and invalidates cached frames; click Play on the control bar or run resume to continue.'),
@@ -152,7 +152,10 @@ export async function call(r,name,a){
   }
   }catch(e){throw e.code?e:invalid(e);}
   const completed=[];let last=null;let observation=a.observation_id;
-  if((typeof a.thought==='string'||Array.isArray(a.tasks)||Array.isArray(a.item))&&typeof r.tasks==='function')await r.tasks({...(Array.isArray(a.tasks)?{steps:a.tasks}:{}),...(Array.isArray(a.item)?{item:a.item}:{}),...(typeof a.thought==='string'?{thought:a.thought}:{})});
+  const hasBatchTasks=Array.isArray(a.tasks)||Array.isArray(a.item);
+  if((typeof a.thought==='string'||hasBatchTasks)&&typeof r.tasks==='function')await r.tasks({...(Array.isArray(a.tasks)?{steps:a.tasks}:{}),...(Array.isArray(a.item)?{item:a.item}:{}),...(typeof a.thought==='string'?{thought:a.thought}:{})});
+  if(!hasBatchTasks)r.hudTurnAge=(r.hudTurnAge||0)+1;
+  r.batchDepth=(r.batchDepth||0)+1;
   if(isChain)r.chainingDepth=(r.chainingDepth||0)+1;
   try{
   for(let i=0;i<plan.length;i++){
@@ -180,7 +183,7 @@ export async function call(r,name,a){
    }catch(e){return {ok:false,completed,failed_index:i,skipped:plan.length-i-1,...(safeWaitMetrics(e.wait_metrics)?{wait_metrics:safeWaitMetrics(e.wait_metrics)}:{}),...(e.delivery_unknown===true||e.code==='input_outcome_unknown'?{delivery_unknown:true}:{}),error:{code:e.code||'batch_step_failed',message:e.message,...(e.hint?{hint:e.hint}:{})},observe_before_continuing:true};}
   }
   return {...last,batch:{completed,skipped:0,...(isChain?{mode:'chain'}:{})}};
-  }finally{if(isChain)r.chainingDepth=Math.max(0,(r.chainingDepth||1)-1);}
+  }finally{r.batchDepth=Math.max(0,(r.batchDepth||1)-1);if(isChain)r.chainingDepth=Math.max(0,(r.chainingDepth||1)-1);}
  }
  return r.action(OPS[name],a);
 }

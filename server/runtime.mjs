@@ -105,23 +105,31 @@ export function savedIdleGuardSeconds(preferencesFile,fallback=10){
   try{const v=JSON.parse(fs.readFileSync(preferencesFile,'utf8').replace(/^\uFEFF/,'')).idle_guard_seconds;if(Number.isInteger(v)&&v>=0&&v<=30)return v;}catch{}
   return fallback;
 }
+const VAGUE_STEP_RE=/^(?:locate(?: target)? window|find(?: target)? window|open(?: requested)? app(?:lication)?|launch(?: target)? app(?:lication)?|inspect(?: window| ui| controls)?|complete(?: requested)? (?:action|task|work)|verify(?: result| output)?|finish(?: task)?|operate (?:app|ui|window)|do task|execute steps|定位窗口|查找窗口|打开应用|启动应用|检查界面|完成操作|完成任务|执行操作|验证结果)$/i;
+function isVagueStepTitle(title){
+  const t=String(title||'').trim();
+  if(!t||VAGUE_STEP_RE.test(t))return true;
+  const hasCjk=/[\u3400-\u9fff]/.test(t);
+  return hasCjk?t.length<6:t.length<12;
+}
 export function normalizeTaskSteps(steps,items){
   const out=[];
   if(Array.isArray(steps)){
-    for(const raw of steps.slice(0,16)){
+    for(const raw of steps.slice(0,24)){
       if(!raw||typeof raw!=='object')continue;
-      const title=String(raw.title??'').trim().slice(0,160);if(!title)continue;
+      const title=String(raw.title??'').trim().slice(0,200);if(!title)continue;
+      const detail=typeof raw.detail==='string'&&raw.detail.trim()?raw.detail.trim().slice(0,160):undefined;
       const s=String(raw.status??'pending').trim().toLowerCase();
-      out.push({title,status:['pending','in_progress','done','failed','skipped'].includes(s)?s:'pending'});
+      out.push({title,...(detail?{detail}:{}),status:['pending','in_progress','done','failed','skipped'].includes(s)?s:'pending'});
     }
   }
   if(Array.isArray(items)){
     for(const entry of items){
-      if(out.length>=16)break;
+      if(out.length>=24)break;
       const txt=String(entry??'').trim();if(!txt)continue;
       const m=/^(pending|in_progress|done|failed|skipped)\s*[:\-]\s*(.+)$/i.exec(txt);
       const status=m?m[1].toLowerCase():'pending';
-      const title=(m?m[2]:txt).trim().slice(0,160);
+      const title=(m?m[2]:txt).trim().slice(0,200);
       if(title)out.push({title,status});
     }
   }
@@ -373,13 +381,13 @@ export class Runtime {
     if(this.state==='stopped')fail('control_stopped','Control is stopped; start a new task with ready before updating tasks.');
     this.currentTasks??=[];this.latestThought??='';
     if(clear===true){
-      this.currentTasks=[];this.latestThought='';
+      this.currentTasks=[];this.latestThought='';this.hudTurnAge=0;
       if(this.guardian?.capabilities?.task_hud===true)await this.guardian.request({op:'tasks',clear:true,...Runtime.prototype.hostLabel.call(this)});
       else this.guardian?.send?.({op:'tasks',clear:true,...Runtime.prototype.hostLabel.call(this)});
       return {updated:true,cleared:true,count:0,steps:[],thought:'',state:this.state};
     }
     const hasSteps=Array.isArray(steps)||Array.isArray(item);
-    if(hasSteps)this.currentTasks=normalizeTaskSteps(steps,item);
+    if(hasSteps){this.currentTasks=normalizeTaskSteps(steps,item);this.hudTurnAge=0;}
     if(typeof thought==='string')this.latestThought=thought.trim().slice(0,220);
     if((hasSteps||typeof thought==='string')&&typeof this.guardian?.start==='function')await this.guardian.start();
     const msg={op:'tasks',...(hasSteps?{steps:this.currentTasks}:{}),...(typeof thought==='string'?{thought:this.latestThought}:{}),...Runtime.prototype.hostLabel.call(this)};
@@ -393,7 +401,7 @@ export class Runtime {
     const hasThought=typeof args.thought==='string'&&args.thought.trim().length>0;
     if(!hasSteps&&!hasThought)return false;
     this.currentTasks??=[];this.latestThought??='';
-    if(hasSteps)this.currentTasks=normalizeTaskSteps(args.tasks,args.item);
+    if(hasSteps){this.currentTasks=normalizeTaskSteps(args.tasks,args.item);this.hudTurnAge=0;}
     if(hasThought)this.latestThought=args.thought.trim().slice(0,220);
     if(push&&this.guardian){
       const msg={op:'tasks',...(hasSteps?{steps:this.currentTasks}:{}),...(hasThought?{thought:this.latestThought}:{}),...Runtime.prototype.hostLabel.call(this)};
@@ -405,11 +413,20 @@ export class Runtime {
   hudStatusFields(){
     if(this.taskOpen!==true||this.state==='stopped')return {};
     const list=this.currentTasks||[];
-    if(!list.length)return {hud_checklist_missing:true,hud_hint:"Top widget task checklist is empty. Pass repeatable --item 'in_progress:...' --item 'pending:...' and --thought '...' on your next command (or run tasks) so the HUD shows your live plan and progress."};
+    if(!list.length)return {hud_checklist_missing:true,hud_hint:"REQUIRED: HUD checklist is empty. Pass 4-10 concrete --item 'status:Click/Type [exact control] — [purpose]' steps and --thought '[last outcome] -> [next target & why]' on your next call."};
     let done=0,cur=null;
     for(const it of list){if(it.status==='done'||it.status==='skipped')done++;else if(!cur&&it.status==='in_progress')cur=it;}
     if(!cur)cur=list.find(it=>it.status==='pending'||it.status==='failed')||null;
-    return {hud_tasks_summary:`${done}/${list.length} done`+(cur?` · ${cur.status}: ${cur.title}`:'')};
+    const out={hud_tasks_summary:`${done}/${list.length} done`+(cur?` · ${cur.status}: ${cur.title}`:'')};
+    const rem=list.length-done,age=this.hudTurnAge||0,observed=(this.frames?.size||0)>0||age>0;
+    if(rem>0&&observed&&(list.length<=2||(cur&&isVagueStepTitle(cur.title)))){
+      out.hud_checklist_too_vague=true;
+      out.hud_hint=`HUD checklist is too coarse (${list.length} item${list.length===1?'':'s'}${cur?`, active: "${cur.title}"`:''}). Expand --item on your next call into 4-10 concrete UI steps naming the exact control/menu to click or edit next and why (format: "in_progress:Click 'Control' — purpose").`;
+    }else if(rem>0&&age>=2){
+      out.hud_checklist_stale=true;
+      out.hud_hint=`HUD checklist has not been updated for ${age} turns. Pass updated --item list on your next call: mark finished steps "done:..." and set "in_progress:Click/Type [exact next control] — [purpose]" plus --thought.`;
+    }
+    return out;
   }
   bindSession(handle){
     const sessions=(this.conversationGrants??=new Map());const seen=(this.conversationSeen??=new Map());
@@ -847,6 +864,7 @@ export class Runtime {
     const generation=this.generation;
     const hasInlineTasks=Array.isArray(args.tasks)||Array.isArray(args.item);
     await Runtime.prototype.applyHudArgs.call(this,args,{push:hasInlineTasks});
+    if(!hasInlineTasks&&!(this.batchDepth>0)&&op!=='focus')this.hudTurnAge=(this.hudTurnAge||0)+1;
     const payload={...args,...this.stamp(),mode:'take',__risk:args.risk==='routine'?'routine':'sensitive'};
     let hudRegion,priorImage;
     delete payload.risk;delete payload.reason;delete payload.observation_id;delete payload.observe;delete payload.thought;delete payload.tasks;delete payload.item;
@@ -948,7 +966,8 @@ export class Runtime {
       // The target window rides along for the control bar and a per-window
       // glow; native accepts it only for an approved app.
       const thoughtNote=(typeof args.thought==='string'&&args.thought.trim()?args.thought.trim():(this.latestThought||String(args.reason||'').trim())).slice(0,220);
-      this.guardian.send({op:'activity',action:op,...(w?{hwnd:Number(w.hwnd)}:{}),...(thoughtNote?{thought:thoughtNote}:{}),...(preview?.label?{label:String(preview.label).slice(0,80)}:{}),...(hasInlineTasks?{steps:this.currentTasks}:{}),...Runtime.prototype.glowTarget.call(this,w),...Runtime.prototype.hostLabel.call(this)});
+      const reasonNote=typeof args.reason==='string'&&args.reason.trim()?args.reason.trim().slice(0,100):'';
+      this.guardian.send({op:'activity',action:op,...(w?{hwnd:Number(w.hwnd)}:{}),...(thoughtNote?{thought:thoughtNote}:{}),...(preview?.label?{label:String(preview.label).slice(0,80)}:{}),...(reasonNote?{reason:reasonNote}:{}),...(hasInlineTasks?{steps:this.currentTasks}:{}),...Runtime.prototype.glowTarget.call(this,w),...Runtime.prototype.hostLabel.call(this)});
       const result=(await this.driver.call(op,payload,actionDeadline(op,payload))).result;
       // Where the action landed, in screen pixels, so the glow's bright part
       // can ease towards it even when the real pointer did not move.
@@ -1095,7 +1114,7 @@ export class Runtime {
   }
   async finish(options={}){
     if(this.finishing)return this.finishing;
-    this.generation++;this.frames.clear();this.grants.clear();this.token='';this.sessionExpired=false;this.currentTasks=[];this.latestThought='';
+    this.generation++;this.frames.clear();this.grants.clear();this.token='';this.sessionExpired=false;this.currentTasks=[];this.latestThought='';this.hudTurnAge=0;
     this.finishing=Promise.resolve().then(()=>Runtime.prototype.finishTransaction.call(this,options));
     try{return await this.finishing;}finally{this.finishing=null;}
   }
@@ -1298,7 +1317,7 @@ export class Runtime {
     this.callerHost=null;
     if(this.stopping)return this.stopping;
     const priorUnconfirmed=this.lastControlReason==='guardian_stop_unconfirmed';
-    this.generation++;this.frames.clear();this.grants.clear();this.currentTasks=[];this.latestThought='';this.state='stopped';this.lastControlReason='requested_stop';
+    this.generation++;this.frames.clear();this.grants.clear();this.currentTasks=[];this.latestThought='';this.hudTurnAge=0;this.state='stopped';this.lastControlReason='requested_stop';
     const work=Promise.resolve().then(()=>this.stopTransaction(priorUnconfirmed));this.stopping=work;
     try{return await work;}finally{if(this.stopping===work)this.stopping=null;}
   }

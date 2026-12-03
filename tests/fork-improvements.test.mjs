@@ -573,41 +573,68 @@ test('inline --item/--thought on ready, focus, snapshot, click, chain and unstar
     assert.match(bareReady.hud_hint, /--item/);
     await call(runtime, 'computer_end', {});
 
-    // 3. ready WITH CLI-parsed --item + --thought populates checklist immediately on turn 1
+    // 3. ready WITH 2 coarse items works initially, then after observation flags hud_checklist_too_vague until expanded to concrete target+purpose steps
     const readyCli = parseArguments(describeCommand('ready').inputSchema, [
       '--apps',
-      '--item', 'in_progress:Focus target window',
-      '--item', 'pending:Export PNG via menu',
+      '--item', 'in_progress:Locate window',
+      '--item', 'pending:Complete task',
       '--thought', 'Starting task and locating window'
     ]);
     const {apps: _apps, ...readyInput} = readyCli;
     const r2 = await call(runtime, 'computer_ready', readyInput);
     assert.equal(r2.ready, true);
     assert.equal(r2.hud_checklist_missing, undefined);
-    assert.equal(r2.hud_tasks_summary, '0/2 done · in_progress: Focus target window');
 
-    // 4. Inline --item + --thought on focus and click advance checklist without extra turns
+    const coarseSnap = await call(runtime, 'computer_snapshot', {hwnd: 77, with_image: false, reason: 'Read window'});
+    assert.equal(coarseSnap.hud_checklist_too_vague, true, '2-line coarse summary is flagged after observing window');
+
+    // 4. Expanding to 4 concrete "Target — purpose" items clears hud_checklist_too_vague, and skipping --item for 2 actions triggers hud_checklist_stale
     const fOut = await call(runtime, 'computer_focus', parseArguments(describeCommand('focus').inputSchema, [
       '--hwnd', '77',
       '--reason', 'Activate CanvasDraw',
-      '--item', 'done:Focus target window',
-      '--item', 'in_progress:Export PNG via menu',
-      '--thought', 'Window focused; opening File -> Export next'
+      '--item', 'done:Focus CanvasDraw window — bring toolbar forward',
+      '--item', 'in_progress:Click File menu — open export submenu',
+      '--item', 'pending:Click Export PNG item — open save dialog',
+      '--item', 'pending:Click Save button — write PNG output',
+      '--thought', 'Window focused -> clicking File menu to open export submenu'
     ]));
-    assert.equal(fOut.hud_tasks_summary, '1/2 done · in_progress: Export PNG via menu');
+    assert.equal(fOut.hud_checklist_too_vague, undefined);
+    assert.equal(fOut.hud_checklist_stale, undefined);
+    assert.equal(fOut.hud_tasks_summary, '1/4 done · in_progress: Click File menu — open export submenu');
+
+    const stale1 = await call(runtime, 'computer_click', {
+      hwnd: 77,
+      observation_id: fOut.metadata.observation_id,
+      index: 1,
+      risk: 'routine',
+      reason: 'Open File menu'
+    });
+    assert.equal(stale1.hud_checklist_stale, undefined);
+
+    const stale2 = await call(runtime, 'computer_click', {
+      hwnd: 77,
+      observation_id: stale1.metadata.observation_id,
+      index: 2,
+      risk: 'routine',
+      reason: 'Open Export submenu'
+    });
+    assert.equal(stale2.hud_checklist_stale, true, '2 actions without updating --item triggers stale reminder');
 
     const cOut = await call(runtime, 'computer_click', parseArguments(describeCommand('click').inputSchema, [
       '--hwnd', '77',
-      '--observation-id', fOut.metadata.observation_id,
+      '--observation-id', stale2.metadata.observation_id,
       '--index', '3',
       '--risk', 'routine',
-      '--reason', 'Export PNG',
-      '--item', 'done:Focus target window',
-      '--item', 'done:Export PNG via menu',
+      '--reason', 'Confirm PNG export',
+      '--item', 'done:Focus CanvasDraw window — bring toolbar forward',
+      '--item', 'done:Click File menu — open export submenu',
+      '--item', 'done:Click Export PNG item — open save dialog',
+      '--item', 'done:Click Save button — write PNG output',
       '--thought', 'PNG exported cleanly'
     ]));
-    assert.equal(cOut.hud_tasks_summary, '2/2 done');
-    assert.equal(delivered.at(-1)?.steps?.filter(s => s.status === 'done').length, 2);
+    assert.equal(cOut.hud_checklist_stale, undefined);
+    assert.equal(cOut.hud_tasks_summary, '4/4 done');
+    assert.equal(delivered.at(-1)?.steps?.filter(s => s.status === 'done').length, 4);
   } finally {
     fs.rmSync(runtime.guardFile, {force: true});
   }

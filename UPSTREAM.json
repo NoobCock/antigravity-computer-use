@@ -72,7 +72,7 @@
     {
       "path": "server/native/Overlay.cs",
       "upstream_sha256": "eaadd8bc72befd9f42aa214dbb1a3ba45f2e28d0c40ed3491ece4414280a4551",
-      "local_sha256": "0ab28ff5f8ede061885bce638ff5ab0681c3efc59c6377ad9ede47ce4c05af28",
+      "local_sha256": "b4c2b0fd4db5d0fc5acbc13b50645af118b5962b57455f8c33a97728f901a071",
       "modified": true
     },
     {
@@ -264,7 +264,7 @@
     },
     {
       "path": "server/runtime.mjs",
-      "sha256": "ea6c92b12ff2e0f45e1bdaecd1cffd8613ad965affa350876ab3449fd7508eba"
+      "sha256": "da3ca57ea70bd213e16ff34692f67a4675b646e6a07fb808788f6700b1afc785"
     },
     {
       "path": "server/mcp.mjs",
@@ -276,7 +276,7 @@
     },
     {
       "path": "server/native/Guardian.cs",
-      "sha256": "852bb11aced6fdbc0882b2b4ab5946b97f1466754a68aef3d112dfbfaca255c8"
+      "sha256": "54d0f0f9a9ac4778682686945f401395898983d206a84108f0ed787baf2c6491"
     },
     {
       "path": "server/native/CursorSafety.cs",
@@ -284,7 +284,7 @@
     },
     {
       "path": "server/native/DesktopVisuals.cs",
-      "sha256": "c3760d22d5573c8c1ac6e1b75a9f3283e16bfb6f336aaab1a725c06a8f33a94a"
+      "sha256": "ce185fe1c1b5a83b386174cd28f524a4f5ae7ee5f183dc84290a111ec0345e32"
     },
     {
       "path": "server/native/Glow.cs",
@@ -312,7 +312,7 @@
     },
     {
       "path": "server/desktop-tools.mjs",
-      "sha256": "d52d93e9679da8f54a60a8321513f03e5c4a10ef27324f60733fdd26a711de57"
+      "sha256": "3af901af98a6cc0fcd19c76333e45f03387160956f1c93e90afdcf48857a27bf"
     },
     {
       "path": "scripts/desktop.mjs",
@@ -616,7 +616,7 @@
     },
     {
       "path": "skills/computer-use/SKILL.md",
-      "sha256": "d77295c14a1f6453046f48c851d63bb4703b0b433c56b275f3fe2576897b009a"
+      "sha256": "1fd83ea66949d3dd75ca9c87bfa3e8d7eef3313c8f575b22a00881573a941bb1"
     },
     {
       "path": "docs/MACOS.md",
@@ -968,7 +968,7 @@
     },
     {
       "path": "tests/fork-improvements.test.mjs",
-      "sha256": "36afbdcc891f8f8bc4c228ee6a76d5588a38bfec0d6492ff07369947d23155a0"
+      "sha256": "56c4ee04da12d11a42b9cebef5edf36dba9ae5233616467843c885ba3c2b31ad"
     }
   ],
   "external_files": [

@@ -431,7 +431,7 @@ namespace Axon {
         TaskPanelForm taskPanel;
         GuardBarForm guardBar;
         readonly List<DesktopVisuals.TaskItem> taskItems=new List<DesktopVisuals.TaskItem>();
-        string latestThought="";
+        string latestThought="",liveStepNote="";
         int idleGuardSeconds=10;
         long approvedRealEvents=-1;
         DateTime allowGraceUntil=DateTime.MinValue;
@@ -1712,8 +1712,11 @@ namespace Axon {
                     latestThought=th;
                 }
                 string lbl=m.ContainsKey("label")&&m["label"]!=null?Convert.ToString(m["label"]).Trim():"";
+                string whyStep=m.ContainsKey("reason")&&m["reason"]!=null?Convert.ToString(m["reason"]).Trim():"";
                 string actNote=lbl.Length>0?(activity+": "+lbl):activity;
-                if(actNote.Length>120)actNote=actNote.Substring(0,120)+"…";
+                if(whyStep.Length>0&&!String.Equals(whyStep,lbl,StringComparison.OrdinalIgnoreCase))actNote+=" — "+whyStep;
+                if(actNote.Length>140)actNote=actNote.Substring(0,140)+"…";
+                liveStepNote=actNote;
                 Overlay.SetPointerNote(!String.IsNullOrEmpty(th)?latestThought:null,actNote);
                 if(m.ContainsKey("steps")&&m["steps"] is object[])ApplyTaskSteps(m["steps"] as object[]);
                 RefreshHud();SyncAttachments();
@@ -1726,7 +1729,7 @@ namespace Axon {
                 if(clr) {
                     ClearTaskUi(false);
                 } else {
-                    if(m.ContainsKey("steps")&&m["steps"] is object[])ApplyTaskSteps(m["steps"] as object[]);
+                    if(m.ContainsKey("steps")&&m["steps"] is object[]){liveStepNote="";ApplyTaskSteps(m["steps"] as object[]);}
                     if(m.ContainsKey("thought")&&m["thought"]!=null) {
                         string t=Convert.ToString(m["thought"]).Trim();
                         if(t.Length>220)t=t.Substring(0,220)+"…";
@@ -2028,21 +2031,23 @@ namespace Axon {
         void ApplyTaskSteps(object[] raw) {
             taskItems.Clear();
             if(raw==null)return;
-            int lim=Math.Min(16,raw.Length);
+            int lim=Math.Min(24,raw.Length);
             for(int i=0;i<lim;i++) {
                 Dictionary<string,object> d=raw[i] as Dictionary<string,object>;
                 if(d==null||!d.ContainsKey("title")||d["title"]==null)continue;
                 string t=Convert.ToString(d["title"]).Trim();
                 if(t.Length==0)continue;
-                if(t.Length>160)t=t.Substring(0,160)+"…";
+                if(t.Length>200)t=t.Substring(0,200)+"…";
+                string dt=d.ContainsKey("detail")&&d["detail"]!=null?Convert.ToString(d["detail"]).Trim():"";
+                if(dt.Length>160)dt=dt.Substring(0,160)+"…";
                 string st=d.ContainsKey("status")&&d["status"]!=null?Convert.ToString(d["status"]).Trim().ToLowerInvariant():"pending";
                 if(st!="pending"&&st!="in_progress"&&st!="done"&&st!="failed"&&st!="skipped")st="pending";
-                DesktopVisuals.TaskItem it=new DesktopVisuals.TaskItem();it.Title=t;it.Status=st;
+                DesktopVisuals.TaskItem it=new DesktopVisuals.TaskItem();it.Title=t;it.Detail=dt;it.Status=st;
                 taskItems.Add(it);
             }
         }
         void ClearTaskUi(bool atOnce) {
-            taskItems.Clear();latestThought="";
+            taskItems.Clear();latestThought="";liveStepNote="";
             Overlay.ClearPointerNote();
             if(taskPanel!=null&&!taskPanel.IsDisposed)taskPanel.Collapse(atOnce);
             SyncAttachments();
@@ -2086,11 +2091,12 @@ namespace Axon {
             if(taskItems.Count>0&&state!="stopped") {
                 if(taskPanel==null||taskPanel.IsDisposed)taskPanel=new TaskPanelForm(this);
                 taskPanel.Recordable(recordVisuals);
-                taskPanel.SetItems(taskItems,visualScale);
+                string sub=liveStepNote.Length>0?liveStepNote:latestThought;
+                taskPanel.SetItems(taskItems,sub,visualScale);
             }
             if(taskPanel!=null&&!taskPanel.IsDisposed) {
                 if(!canShow||prompting||state=="stopped")taskPanel.HideForCapture();
-                else { taskPanel.RestoreAfterCapture(); taskPanel.Place(Left,Top,Bottom,low,gap,gh>0?gh+gap:0,visualScale); }
+                else { taskPanel.RestoreAfterCapture(); taskPanel.Place(Left,Width,Top,Bottom,wk,low,gap,gh>0?gh+gap:0,visualScale); }
             }
         }
         // Always-expanded task checklist under the bar; smooth height tween, click-through.
@@ -2098,6 +2104,7 @@ namespace Axon {
             readonly Guardian owner;
             readonly List<DesktopVisuals.TaskItem> list=new List<DesktopVisuals.TaskItem>();
             readonly System.Windows.Forms.Timer anim=new System.Windows.Forms.Timer();
+            string liveSub="";
             float curH,fromH,dstH,zoom=1f;
             DateTime animAt;bool capHid,rec;
             internal TaskPanelForm(Guardian o) {
@@ -2112,10 +2119,10 @@ namespace Axon {
             internal void Recordable(bool on) {rec=on;if(IsHandleCreated)SetWindowDisplayAffinity(Handle,on?0u:0x11u);}
             internal void HideForCapture() {capHid=true;if(Visible)Hide();}
             internal void RestoreAfterCapture() {if(!capHid)return;capHid=false;if(curH>1f||dstH>1f){if(!Visible)Show();Present();}}
-            internal void SetItems(List<DesktopVisuals.TaskItem> src,float sc) {
-                zoom=sc;list.Clear();
-                for(int i=0;i<src.Count;i++){DesktopVisuals.TaskItem c=new DesktopVisuals.TaskItem();c.Title=src[i].Title;c.Status=src[i].Status;list.Add(c);}
-                float next=DesktopVisuals.TaskPanelHeight(list.Count);
+            internal void SetItems(List<DesktopVisuals.TaskItem> src,string sub,float sc) {
+                zoom=sc;liveSub=sub??"";list.Clear();
+                for(int i=0;i<src.Count;i++){DesktopVisuals.TaskItem c=new DesktopVisuals.TaskItem();c.Title=src[i].Title;c.Detail=src[i].Detail;c.Status=src[i].Status;list.Add(c);}
+                float next=DesktopVisuals.TaskPanelHeight(list,liveSub);
                 if(Math.Abs(next-dstH)>.5f) {
                     if(!Visible&&curH<2f&&DesktopVisuals.MotionEnabled)curH=12f;
                     fromH=curH;dstH=next;animAt=DateTime.UtcNow;
@@ -2127,15 +2134,17 @@ namespace Axon {
                 Present();
             }
             internal void Collapse(bool atOnce) {
-                list.Clear();
+                list.Clear();liveSub="";
                 if(atOnce||!DesktopVisuals.MotionEnabled||!Visible){curH=dstH=fromH=0;anim.Stop();if(Visible)Hide();return;}
                 fromH=curH;dstH=0;animAt=DateTime.UtcNow;anim.Start();
             }
-            internal void Place(int barL,int barT,int barB,bool low,int gap,int extra,float sc) {
+            internal void Place(int barL,int barW,int barT,int barB,Rectangle wk,bool low,int gap,int extra,float sc) {
                 zoom=sc;
-                int w=(int)Math.Round(DesktopVisuals.HudWidth*sc),h=Math.Max(1,(int)Math.Round(Math.Max(curH,1f)*sc));
+                int w=(int)Math.Round(DesktopVisuals.TaskPanelWidth*sc),h=Math.Max(1,(int)Math.Round(Math.Max(curH,1f)*sc));
+                int side=(int)Math.Ceiling(12*sc);
+                int x=Math.Max(wk.Left+side,Math.Min(wk.Right-w-side,barL+(barW-w)/2));
                 int y=low?(barT-gap-extra-h):(barB+gap+extra);
-                Bounds=new Rectangle(barL,y,w,h);
+                Bounds=new Rectangle(x,y,w,h);
                 Present();
             }
             void Step() {
@@ -2147,10 +2156,10 @@ namespace Axon {
             }
             void Present() {
                 if(!IsHandleCreated||capHid||!Visible||curH<2f||list.Count==0)return;
-                int w=Math.Max(1,(int)Math.Round(DesktopVisuals.HudWidth*zoom)),h=Math.Max(2,(int)Math.Round(curH*zoom));
+                int w=Math.Max(1,(int)Math.Round(DesktopVisuals.TaskPanelWidth*zoom)),h=Math.Max(2,(int)Math.Round(curH*zoom));
                 try {
                     using(Bitmap bmp=new Bitmap(w,h,System.Drawing.Imaging.PixelFormat.Format32bppPArgb)) {
-                        using(Graphics g=Graphics.FromImage(bmp)){g.Clear(Color.Transparent);g.ScaleTransform(zoom,zoom);DesktopVisuals.TaskPanel(g,list,curH,SystemInformation.HighContrast);}
+                        using(Graphics g=Graphics.FromImage(bmp)){g.Clear(Color.Transparent);g.ScaleTransform(zoom,zoom);DesktopVisuals.TaskPanel(g,list,curH,SystemInformation.HighContrast,liveSub);}
                         Overlay.Present(Handle,bmp,Left,Top,255);
                     }
                 } catch {}
