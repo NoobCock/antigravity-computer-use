@@ -639,3 +639,150 @@ test('inline --item/--thought on ready, focus, snapshot, click, chain and unstar
     fs.rmSync(runtime.guardFile, {force: true});
   }
 });
+
+test('predictive blind menu chaining resolves fuzzy UIA shortcuts, live Windows ScreenOcr word spans, and sleep->pixel batches', async t => {
+  if (process.platform === 'win32') {
+    const win = process.env.WINDIR || 'C:\\Windows';
+    const csc = path.join(win, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
+    const winRtDll = path.join(win, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'System.Runtime.WindowsRuntime.dll');
+    const mediaWinmd = path.join(win, 'System32', 'WinMetadata', 'Windows.Media.winmd');
+    if (fs.existsSync(csc) && fs.existsSync(winRtDll) && fs.existsSync(mediaWinmd)) {
+      const dir = testDirectory('fork-ocr-tests');
+      fs.mkdirSync(dir, {recursive: true});
+      const harnessCs = path.join(dir, 'OcrMenuTest.cs');
+      const harnessExe = path.join(dir, 'OcrMenuTest.exe');
+      fs.writeFileSync(harnessCs, `
+using System;
+using System.Drawing;
+using System.Drawing.Imaging;
+using Axon;
+
+class OcrMenuTest {
+  static int Main() {
+    if (!ScreenOcr.Available) return 0;
+    using (Bitmap bmp = new Bitmap(680, 320, PixelFormat.Format32bppArgb)) {
+      using (Graphics g = Graphics.FromImage(bmp)) {
+        g.Clear(Color.FromArgb(46, 52, 57));
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        using (Font barF = new Font("Segoe UI", 10f, FontStyle.Bold))
+        using (Brush barB = new SolidBrush(Color.FromArgb(210, 216, 220))) {
+          g.DrawString("FILE   EDIT   ADD   PATTERNS   VIEW   OPTIONS   TOOLS", barF, barB, 16, 10);
+        }
+        using (Brush menuBg = new SolidBrush(Color.FromArgb(62, 69, 74)))
+          g.FillRectangle(menuBg, 145, 38, 290, 220);
+        string[] rows = {
+          "Find first empty...       Shift+F4",
+          "Rename and color...       F2",
+          "Clone                     Shift+Ctrl+C",
+          "Split by channel"
+        };
+        using (Font menuF = new Font("Segoe UI", 9.5f))
+        using (Brush menuB = new SolidBrush(Color.FromArgb(196, 204, 208))) {
+          for (int i = 0; i < rows.Length; i++) g.DrawString(rows[i], menuF, menuB, 158, 48 + i * 32);
+        }
+      }
+      var pat = ScreenOcr.FindMatches(bmp, "PATTERNS");
+      if (pat.Count == 0) throw new Exception("Failed to OCR horizontal menu bar word PATTERNS");
+      double patCx = pat[0].X + pat[0].W * 0.5;
+      if (patCx < 140 || patCx > 280) throw new Exception("PATTERNS span landed on whole line instead of word: cx=" + patCx);
+
+      var clone = ScreenOcr.FindMatches(bmp, "Clone");
+      if (clone.Count == 0) throw new Exception("Failed to OCR dark-UI menu row Clone");
+      double cloneCx = clone[0].X + clone[0].W * 0.5;
+      double cloneCy = clone[0].Y + clone[0].H * 0.5;
+      if (cloneCx < 150 || cloneCx > 240 || cloneCy < 105 || cloneCy > 140)
+        throw new Exception("Clone span center out of bounds: " + cloneCx + "," + cloneCy);
+    }
+    Console.WriteLine("WIN_OCR_SPAN_OK");
+    return 0;
+  }
+}
+`);
+      const built = spawnSync(csc, [
+        '-nologo', '-optimize+', '-d:AGCU_WIN_OCR', '-out:' + harnessExe,
+        '-r:System.Drawing.dll',
+        '-r:' + winRtDll,
+        '-r:' + path.join(win, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'System.Runtime.dll'),
+        '-r:' + path.join(win, 'System32', 'WinMetadata', 'Windows.Foundation.winmd'),
+        '-r:' + path.join(win, 'System32', 'WinMetadata', 'Windows.Storage.winmd'),
+        '-r:' + path.join(win, 'System32', 'WinMetadata', 'Windows.Graphics.winmd'),
+        '-r:' + mediaWinmd,
+        '-r:' + path.join(win, 'System32', 'WinMetadata', 'Windows.Globalization.winmd'),
+        path.resolve('server/native/ScreenOcr.cs'),
+        harnessCs
+      ], {windowsHide: true, encoding: 'utf8'});
+      assert.equal(built.status, 0, built.stdout + built.stderr);
+      const ran = spawnSync(harnessExe, [], {windowsHide: true, encoding: 'utf8'});
+      assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+      assert.match(ran.stdout, /WIN_OCR_SPAN_OK/);
+    }
+  }
+
+  // Runtime end-to-end: one predictive chain crosses OCR top-bar -> sleep -> fuzzy UIA shortcut item -> blind OCR submenu item!
+  const {runtime, calls} = makeMockRuntime({permanentTakeover: true});
+  const origCall = runtime.driver.call.bind(runtime.driver);
+  let menuStage = 0;
+  runtime.driver.info.ocr_find = true;
+  runtime.driver.call = async (op, args) => {
+    if (op === 'snapshot') {
+      const nodes = menuStage === 1
+        ? [{i: 11, role: 'ListItem', name: 'Rename and color...\tF2', depth: 1, rect: [220, 180, 180, 24], patterns: ['Invoke']}]
+        : [{i: 1, role: 'Window', name: 'DAW', depth: 0, rect: [100, 100, 1000, 700], patterns: []}]; // BLIND TREE on stage 0 & 2
+      return {result: {snapshot_id: 'snap-stage-' + menuStage, nodes, truncated: false}};
+    }
+    if (op === 'ocr_find') {
+      if (args.query === 'PATTERNS') return {result: {found: true, text: 'PATTERNS', score: 100, point: [240, 114]}};
+      if (args.query === 'Split by channel') {
+        assert.deepEqual(args.near, [310, 192], 'passes previous step click point as popup proximity anchor');
+        return {result: {found: true, text: 'Split by channel', score: 100, point: [255, 290]}};
+      }
+      return {result: {found: false}};
+    }
+    if (op === 'click') {
+      menuStage++;
+      const pt = args.point || [310, 192];
+      calls.push({op, args});
+      return {result: {point: pt, method: 'physical_click'}};
+    }
+    return origCall(op, args);
+  };
+
+  try {
+    await runtime.ready();
+    const obs0 = await call(runtime, 'computer_snapshot', {hwnd: 77, with_image: true, reason: 'Initial DAW view'});
+    const chainParsed = parseRunArguments(describeCommand('chain').inputSchema, [
+      '--hwnd', '77',
+      '--observation-id', obs0.metadata.observation_id,
+      '--reason', 'Open PATTERNS, rename, then split by channel in one chain',
+      '--step', 'click', '--ocr', 'PATTERNS',
+      '--step', 'sleep', '--ms', '40',
+      '--step', 'click', '--name', 'Rename and color', '--role', 'MenuItem',
+      '--step', 'sleep', '--ms', '40',
+      '--step', 'click', '--name', 'Split by channel'
+    ], describeCommand, {maxSteps: 24});
+
+    const out = await call(runtime, 'computer_chain', chainParsed);
+    assert.equal(out.batch.completed.length, 5);
+    assert.equal(out.batch.skipped, 0);
+    const clickCalls = calls.filter(c => c.op === 'click');
+    assert.deepEqual(clickCalls[0].args.point, [240, 114], 'step 1 clicked PATTERNS via OCR');
+    assert.equal(clickCalls[1].args.index, 11, 'step 3 fuzzy-matched MenuItem Rename and color -> ListItem Rename and color...\\tF2');
+    assert.deepEqual(clickCalls[2].args.point, [255, 290], 'step 5 fell back from missing UIA name to live native OCR');
+
+    // Verify computer_run with named click -> sleep -> pixel click preserves image across sleep (no no_image error)
+    menuStage = 1;
+    const obs1 = await call(runtime, 'computer_snapshot', {hwnd: 77, with_image: true, reason: 'Framed before run'});
+    const runOut = await call(runtime, 'computer_run', parseRunArguments(describeCommand('run').inputSchema, [
+      '--hwnd', '77',
+      '--observation-id', obs1.metadata.observation_id,
+      '--reason', 'Click item, sleep, then click canvas pixel',
+      '--step', 'click', '--index', '11', '--risk', 'routine',
+      '--step', 'sleep', '--ms', '30',
+      '--step', 'click', '--x', '400', '--y', '300', '--risk', 'routine'
+    ], describeCommand));
+    assert.equal(runOut.batch.completed.length, 3);
+    assert.equal(runOut.batch.skipped, 0);
+  } finally {
+    fs.rmSync(runtime.guardFile, {force: true});
+  }
+});

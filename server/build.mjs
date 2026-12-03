@@ -37,6 +37,7 @@ const WIN_SOURCES = [
   path.join(HERE, 'native', 'CallerGate.cs'),
   path.join(HERE, 'native', 'ApprovalMemory.cs'),
   path.join(HERE, 'native', 'BarBody.cs'),
+  path.join(HERE, 'native', 'ScreenOcr.cs'),
 ];
 const MAC_SOURCES = [path.join(HERE, 'native', 'AxonHost.swift'), ...['PrivateStorage.swift','MacControl.swift','MacDesign.swift','MacAccessPrompt.swift','MacGlow.swift','MacGuardian.swift','MacBar.swift','MacVisuals.swift','MacPhosphorIcons.swift','MacOperations.swift','MacCallerGate.swift'].map(name=>path.join(HERE,'native','macos',name))];
 
@@ -110,6 +111,21 @@ function findGacAssembly(name) {
   return null;
 }
 
+function findWinOcrRefs(csc) {
+  const win = process.env.WINDIR || process.env.SystemRoot || 'C:\\Windows';
+  const fwDir = path.dirname(csc);
+  const files = [
+    path.join(fwDir, 'System.Runtime.WindowsRuntime.dll'),
+    path.join(fwDir, 'System.Runtime.dll'),
+    path.join(win, 'System32', 'WinMetadata', 'Windows.Foundation.winmd'),
+    path.join(win, 'System32', 'WinMetadata', 'Windows.Storage.winmd'),
+    path.join(win, 'System32', 'WinMetadata', 'Windows.Graphics.winmd'),
+    path.join(win, 'System32', 'WinMetadata', 'Windows.Media.winmd'),
+    path.join(win, 'System32', 'WinMetadata', 'Windows.Globalization.winmd'),
+  ];
+  return files.every(f => fs.existsSync(f)) ? files : null;
+}
+
 function computeStamp(csc, refs) {
   const h = createHash('sha256');
   for (const f of SOURCES) h.update(fs.readFileSync(f));
@@ -163,7 +179,8 @@ export function ensureHost({ force = false, log = () => {} } = {}) {
     );
   }
 
-  const stamp = computeStamp(csc, refs);
+  const winOcrRefs = findWinOcrRefs(csc);
+  const stamp = computeStamp(csc, winOcrRefs ? [...refs, 'AGCU_WIN_OCR', ...winOcrRefs] : refs);
   const exe = exeFor(stamp);
 
   if (!force && fs.existsSync(exe)) {
@@ -185,6 +202,7 @@ export function ensureHost({ force = false, log = () => {} } = {}) {
     '-target:exe',
     '-platform:anycpu',
     '-out:' + temp,
+    ...(winOcrRefs ? ['-d:AGCU_WIN_OCR', ...winOcrRefs.map(r => '-r:' + r)] : []),
     ...refs.map((r) => '-r:' + r),
     '-r:System.Web.Extensions.dll',
     '-r:System.Drawing.dll',

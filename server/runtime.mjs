@@ -209,6 +209,27 @@ export function observedIndex(elements,selector){
  if(!Number.isSafeInteger(matches[0].i)||matches[0].i<0)fail('bad_observed_target','The observed control has no valid native index. Observe again; no input was sent.');
  return matches[0].i;
 }
+const MENU_ROLES=new Set(['MenuItem','ListItem','Button','RadioButton','CheckBox','ComboBox','TreeItem','Custom','TabItem','Hyperlink']);
+function normUiName(raw){
+ return String(raw??'').replace(/\t.*$/,'').replace(/\s{2,}(?:(?:Shift|Ctrl|Alt|Cmd|Win)\s*\+\s*)+[A-Za-z0-9]+$/i,'').replace(/^&(?=\S)/,'').replace(/(?:\.\.\.|…|▸|►)+$/,'').replace(/([\u3400-\u9fff])\s+([\u3400-\u9fff])/g,'$1$2').replace(/\s+/g,' ').trim().toLowerCase();
+}
+export function fuzzyObservedIndex(elements,selector){
+ const q=normUiName(selector?.name);if(!q)return null;
+ const wantRole=typeof selector?.role==='string'&&selector.role.trim()?selector.role.trim():null;
+ const list=(elements||[]).filter(n=>Number.isSafeInteger(n?.i)&&n.i>=0&&typeof n.name==='string'&&n.name.trim());
+ const pick=fn=>{const m=list.filter(fn);return m.length===1?m[0].i:null;};
+ if(wantRole){
+  const exactRole=pick(n=>n.role===wantRole&&normUiName(n.name)===q);if(exactRole!==null)return exactRole;
+  if(MENU_ROLES.has(wantRole)){const flexRole=pick(n=>MENU_ROLES.has(n.role)&&normUiName(n.name)===q);if(flexRole!==null)return flexRole;}
+ }else{
+  const anyRole=pick(n=>normUiName(n.name)===q);if(anyRole!==null)return anyRole;
+ }
+ if(q.length>=3){
+  const pref=pick(n=>(!wantRole||n.role===wantRole||(MENU_ROLES.has(wantRole)&&MENU_ROLES.has(n.role)))&&normUiName(n.name).startsWith(q));
+  if(pref!==null)return pref;
+ }
+ return null;
+}
 
 // Native typing is paced (about 45 ms per character, slower in busy apps), so a
 // long type can outlast the worker's fixed 30 s deadline and end as an unknown
@@ -789,7 +810,7 @@ export class Runtime {
       try {
         if(args.require_native_budget===true&&Number.isFinite(args.native_snapshot_deadline)&&performance.now()>=args.native_snapshot_deadline)fail('wait_observation_timeout','The wait budget expired before the screenshot could start. Inspect the app; do not replay prior input.');
         const captureBudget=Number.isFinite(args.native_snapshot_deadline)?Math.max(100,Math.min(8000,Math.floor(args.native_snapshot_deadline-performance.now()))):null;
-        const needsOcr=process.platform==='darwin'&&(nodes.length<=2||rendered.includes('BLIND TREE'));
+        const needsOcr=args.ocr===true||((process.platform==='darwin'||this.driver?.info?.ocr_find===true)&&(nodes.length<=4||rendered.includes('BLIND TREE')));
         image=(await this.driver.call('screenshot',{...metadata,max_width:Math.min(args.max_width||1400,targetImageSize(w.rect[2],w.rect[3])[0]),quality:80,...(needsOcr?{ocr:true}:{})},captureBudget!==null?{timeoutMs:captureBudget+100}:undefined)).result;
       }
       catch(error){
@@ -819,8 +840,48 @@ export class Runtime {
     if(generation!==this.generation||workerEpoch!==this.driver.epoch)fail('control_changed','Control or native worker changed during observation. Discard this frame and observe again.');
     for(const [id,frame] of this.frames){const age=Date.now()-frame.at,monoAge=Object.hasOwn(frame,'atMono')?performance.now()-frame.atMono:null;if(!Number.isFinite(frame.at)||!Number.isFinite(age)||age<0||age>contract.frame_ms||(monoAge!==null&&(!Number.isFinite(frame.atMono)||!Number.isFinite(monoAge)||monoAge<0||monoAge>contract.frame_ms))||frame.workerEpoch!==workerEpoch)this.frames.delete(id);}
     while(this.frames.size>=16)this.frames.delete(this.frames.keys().next().value);
-    this.frames.set(response.observation_id,{at:response.at,atMono:capturedMono,hwnd:response.hwnd,key:appKey(w),snapshot:tree.snapshot_id,image:image||carriedImage,workerEpoch,elements:tree.nodes,viewTree:comparableView(rendered),viewIncomplete:treeIncomplete,viewQuery:args.query,viewMaxNodes:args.max_nodes});
+    this.frames.set(response.observation_id,{at:response.at,atMono:capturedMono,hwnd:response.hwnd,key:appKey(w),snapshot:tree.snapshot_id,image:image||carriedImage,screenText:Array.isArray(image?.screen_text)?image.screen_text:null,workerEpoch,elements:tree.nodes,viewTree:comparableView(rendered),viewIncomplete:treeIncomplete,viewQuery:args.query,viewMaxNodes:args.max_nodes});
     return {metadata:response,image,...Runtime.prototype.hudStatusFields.call(this)};
+  }
+  async resolveOcrTarget(w,f,rawQuery,nearArg){
+    const query=String(rawQuery??'').trim();
+    if(!query)fail('bad_selector','Supply nonempty --ocr screen text to locate.');
+    let nearPt=null;
+    if(Array.isArray(nearArg)&&nearArg.length===2&& nearArg.every(Number.isSafeInteger)){
+      nearPt=f?.image?imagePoint(f.image,nearArg[0],nearArg[1]):[...nearArg];
+    }else if(this.lastActionHwnd===Number(w.hwnd)&&Array.isArray(this.lastActionPoint)&&this.lastActionPoint.length===2){
+      nearPt=this.lastActionPoint;
+    }
+    await this.driver.start?.();
+    try{
+      const hit=(await this.driver.call('ocr_find',{...this.stamp(),hwnd:Number(w.hwnd),__pid:w.pid,__started:w.started,query,...(nearPt?{near:nearPt}:{})})).result;
+      if(hit?.found===true&&Array.isArray(hit.point)&&hit.point.length===2)return hit.point.map(Number);
+      if(hit?.ambiguous===true)fail('ambiguous_observed_target',`Multiple screen text matches for "${query}". Pass --near X,Y near the open menu/dropdown or take a snapshot --image.`);
+    }catch(err){
+      if(err?.code==='ambiguous_observed_target'||err?.code==='window_capture_unavailable'||err?.code==='window_minimized')throw err;
+    }
+    // Fallback to cached frame screenText (macOS Vision OCR or mocked frames)
+    const q=normUiName(query);
+    if(q&&Array.isArray(f?.screenText)&&f.screenText.length){
+      const scored=f.screenText.map(it=>{
+        const c=normUiName(it?.text);if(!c)return null;
+        const sc=c===q?100:c.startsWith(q+' ')?86:(q.length>=3&&c.startsWith(q))?78:(q.length>=3&&c.includes(q))?64:0;
+        if(!sc)return null;
+        const pt=Number.isSafeInteger(it.sx)&&Number.isSafeInteger(it.sy)?[it.sx,it.sy]:(f.image&&Number.isInteger(it.x)&&Number.isInteger(it.y)?imagePoint(f.image,it.x,it.y):null);
+        return pt?{pt,sc,text:it.text}:null;
+      }).filter(Boolean);
+      if(scored.length){
+        const top=Math.max(...scored.map(s=>s.sc));
+        const best=scored.filter(s=>s.sc>=top-6);
+        if(best.length===1)return best[0].pt;
+        if(nearPt){
+          best.sort((a,b)=>Math.hypot(a.pt[0]-nearPt[0],a.pt[1]-nearPt[1])-Math.hypot(b.pt[0]-nearPt[0],b.pt[1]-nearPt[1]));
+          if(Math.hypot(best[0].pt[0]-nearPt[0],best[0].pt[1]-nearPt[1])+70<Math.hypot(best[1].pt[0]-nearPt[0],best[1].pt[1]-nearPt[1]))return best[0].pt;
+        }
+        fail('ambiguous_observed_target',`Multiple screen text matches for "${query}". Pass --near X,Y or take a snapshot --image.`);
+      }
+    }
+    fail('target_not_observed',`No control or on-screen OCR text matched "${query}". Inspect a fresh snapshot --image; no input was sent.`);
   }
   async sleep(args){
     const w=await this.grant(Number(args.hwnd),args.reason,{observationOnly:true});this.check();
@@ -867,7 +928,7 @@ export class Runtime {
     if(!hasInlineTasks&&!(this.batchDepth>0)&&op!=='focus')this.hudTurnAge=(this.hudTurnAge||0)+1;
     const payload={...args,...this.stamp(),mode:'take',__risk:args.risk==='routine'?'routine':'sensitive'};
     let hudRegion,priorImage;
-    delete payload.risk;delete payload.reason;delete payload.observation_id;delete payload.observe;delete payload.thought;delete payload.tasks;delete payload.item;
+    delete payload.risk;delete payload.reason;delete payload.observation_id;delete payload.observe;delete payload.thought;delete payload.tasks;delete payload.item;delete payload.ocr;delete payload.near;
     if(w){
       payload.hwnd=Number(w.hwnd);payload.__pid=w.pid;payload.__started=w.started;
       if(!['focus','fit_window','resize_window','close_window'].includes(op)){
@@ -879,7 +940,22 @@ export class Runtime {
         if(f.image&&JSON.stringify(f.image.window||f.image.source)!==JSON.stringify(w.rect))fail('window_moved','Window moved or resized. Observe again.');
         // A refusal raised before any input leaves the frame unchanged, so it stays usable (its original age still applies).
         try{
-        if(['name','role','automation_id'].some(k=>Object.hasOwn(args,k))){payload.index=observedIndex(f.elements,args);delete payload.name;delete payload.role;delete payload.automation_id;}
+        if(typeof args.ocr==='string'){
+          const uiIdx=fuzzyObservedIndex(f.elements,{name:args.ocr,...(typeof args.role==='string'?{role:args.role}:{})});
+          if(uiIdx!==null){payload.index=uiIdx;delete payload.role;}
+          else{payload.point=await Runtime.prototype.resolveOcrTarget.call(this,w,f,args.ocr,args.near);delete payload.role;}
+        }else if(['name','role','automation_id'].some(k=>Object.hasOwn(args,k))){
+          try{payload.index=observedIndex(f.elements,args);}
+          catch(selErr){
+            if(selErr?.code==='target_not_observed'&&this.chainingDepth>0&&typeof args.name==='string'&&!Object.hasOwn(args,'automation_id')){
+              const fIdx=fuzzyObservedIndex(f.elements,args);
+              if(fIdx!==null)payload.index=fIdx;
+              else if(['click','scroll'].includes(op))payload.point=await Runtime.prototype.resolveOcrTarget.call(this,w,f,args.name,args.near);
+              else throw selErr;
+            }else throw selErr;
+          }
+          delete payload.name;delete payload.role;delete payload.automation_id;
+        }
         if(payload.index!=null){payload.snapshot_id=f.snapshot;}
         if(args.x!=null||args.y!=null){if(!f.image)fail('no_image',NO_IMAGE);payload.point=imagePoint(f.image,args.x,args.y);delete payload.x;delete payload.y;}
         if(op==='drag'){
@@ -972,7 +1048,7 @@ export class Runtime {
       // Where the action landed, in screen pixels, so the glow's bright part
       // can ease towards it even when the real pointer did not move.
       const landed=actionPoint(result);
-      if(landed&&w)this.guardian.send({op:'activity',action:op,hwnd:Number(w.hwnd),point:landed,...Runtime.prototype.glowTarget.call(this,w)});
+      if(landed&&w){this.lastActionPoint=landed;this.lastActionHwnd=Number(w.hwnd);this.guardian.send({op:'activity',action:op,hwnd:Number(w.hwnd),point:landed,...Runtime.prototype.glowTarget.call(this,w)});}
       if(op==='click'&&payload.physical)this.guardian.send({op:'activity',action:op,click_feedback:true,...(w?{hwnd:Number(w.hwnd)}:{})});
       return result;
     });
@@ -981,7 +1057,7 @@ export class Runtime {
       if(generation!==this.generation)fail('control_changed','Control changed during execution. Inspect the result; do not replay this action.');
       if(op==='close_window')return {result,input_completed:true,verification_required:true,refresh_apps:true,...Runtime.prototype.hudStatusFields.call(this)};
       const defaultSettle=op==='move'?0:(this.chainingDepth>0?35:180);
-      return {result,input_completed:true,verification_required:true,...Runtime.prototype.hudStatusFields.call(this),...(w?await observeAfterInput(this,{hwnd:w.hwnd,settle_ms:defaultSettle,...args.observe,...(this.chainingDepth>0&&priorImage?{carry_image:priorImage}:{})}):{})};
+      return {result,input_completed:true,verification_required:true,...Runtime.prototype.hudStatusFields.call(this),...(w?await observeAfterInput(this,{hwnd:w.hwnd,settle_ms:defaultSettle,...args.observe,...((this.chainingDepth>0||this.batchDepth>0)&&priorImage?{carry_image:priorImage}:{})}):{})};
     }
     catch(error){return {result,input_completed:true,verification_required:true,observe_before_continuing:true,...Runtime.prototype.hudStatusFields.call(this),verification_error:{code:error.code||'observation_failed',message:error.message,...(error.hint?{hint:error.hint}:{})}};}
   }
@@ -1114,7 +1190,7 @@ export class Runtime {
   }
   async finish(options={}){
     if(this.finishing)return this.finishing;
-    this.generation++;this.frames.clear();this.grants.clear();this.token='';this.sessionExpired=false;this.currentTasks=[];this.latestThought='';this.hudTurnAge=0;
+    this.generation++;this.frames.clear();this.grants.clear();this.token='';this.sessionExpired=false;this.currentTasks=[];this.latestThought='';this.hudTurnAge=0;this.lastActionPoint=null;this.lastActionHwnd=0;
     this.finishing=Promise.resolve().then(()=>Runtime.prototype.finishTransaction.call(this,options));
     try{return await this.finishing;}finally{this.finishing=null;}
   }
@@ -1317,7 +1393,7 @@ export class Runtime {
     this.callerHost=null;
     if(this.stopping)return this.stopping;
     const priorUnconfirmed=this.lastControlReason==='guardian_stop_unconfirmed';
-    this.generation++;this.frames.clear();this.grants.clear();this.currentTasks=[];this.latestThought='';this.hudTurnAge=0;this.state='stopped';this.lastControlReason='requested_stop';
+    this.generation++;this.frames.clear();this.grants.clear();this.currentTasks=[];this.latestThought='';this.hudTurnAge=0;this.lastActionPoint=null;this.lastActionHwnd=0;this.state='stopped';this.lastControlReason='requested_stop';
     const work=Promise.resolve().then(()=>this.stopTransaction(priorUnconfirmed));this.stopping=work;
     try{return await work;}finally{if(this.stopping===work)this.stopping=null;}
   }

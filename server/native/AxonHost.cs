@@ -645,6 +645,7 @@ namespace Axon
             ready["pid"] = System.Diagnostics.Process.GetCurrentProcess().Id;
             ready["desktop_context"] = DesktopContext.Inspect();
             ready["hud_avoidance"] = true;
+            ready["ocr_find"] = ScreenOcr.Available;
             ready["clr"] = Environment.Version.ToString();
             ready["presence"] = Presence.HooksOk;
             ready["overlay"] = Overlay.Enabled;
@@ -691,7 +692,7 @@ namespace Axon
                     // so a foreground the action takes can be handed back.
                     bool tracked = BorrowTracked(op, a);
                     IntPtr fgBefore = tracked ? Native.GetForegroundWindow() : IntPtr.Zero;
-                    try { if (op == "snapshot" || op == "screenshot" || op == "describe" || op == "wait_for") ControlFence.Before(op,a,"",true); if (IsActingOp(op) || op == "clipboard" || op == "paste_files" || op == "open" || op == "file_dialog" || op == "launch") ControlFence.Before(op, a, PreviewLabel(a)); result = Dispatch(op, a); }
+                    try { if (op == "snapshot" || op == "screenshot" || op == "ocr_find" || op == "describe" || op == "wait_for") ControlFence.Before(op,a,"",true); if (IsActingOp(op) || op == "clipboard" || op == "paste_files" || op == "open" || op == "file_dialog" || op == "launch") ControlFence.Before(op, a, PreviewLabel(a)); result = Dispatch(op, a); }
                     finally
                     {
                         _busy = false; sw.Stop();
@@ -753,6 +754,7 @@ namespace Axon
                 case "close_window": return OpCloseWindow(a);
                 case "wait_for": return OpWaitFor(a);
                 case "screenshot": return OpScreenshot(a);
+                case "ocr_find": return OpOcrFind(a);
                 case "clipboard": return OpClipboard(a);
                 case "paste": return OpPaste(a);
                 case "paste_files": return OpPasteFiles(a);
@@ -4545,6 +4547,11 @@ namespace Axon
                 double scale = Math.Min(1.0, maxWidth / (double)region.Width);
                 nw = Math.Max(1, (int)(region.Width * scale));
                 nh = Math.Max(1, (int)(region.Height * scale));
+                List<Dictionary<string, object>> ocrText = null;
+                if (Bool(Get(a, "ocr"), false) && ScreenOcr.Available)
+                {
+                    ocrText = ScreenOcr.ScanLines(full, region, nw / (double)region.Width, nh / (double)region.Height);
+                }
 
                 using (Bitmap small = new Bitmap(nw, nh))
                 {
@@ -4572,6 +4579,7 @@ namespace Axon
                         bytes = ms.ToArray();
                     }
                 }
+                if (ocrText != null) a["__ocr_result"] = ocrText;
             }
 
             Dictionary<string, object> res = new Dictionary<string, object>();
@@ -4596,10 +4604,165 @@ namespace Axon
                     res["client"] = new int[] { Math.Max(0, cx), Math.Max(0, cy), Math.Min(cw, nw - Math.Max(0, cx)), Math.Min(ch, nh - Math.Max(0, cy)) };
                 }
             }
+            if (a.ContainsKey("__ocr_result")) res["screen_text"] = a["__ocr_result"];
             res["bytes"] = bytes.Length;
             res["capture"] = capture;
             res["data"] = Convert.ToBase64String(bytes);
             return res;
+        }
+
+        static object OpOcrFind(Dictionary<string, object> a)
+        {
+            string query = Str(Get(a, "query"));
+            if (string.IsNullOrEmpty(query) || query.Trim().Length == 0)
+                throw new AxonError("bad_selector", "OCR query cannot be empty.", null);
+            if (!ScreenOcr.Available)
+                return new Dictionary<string, object> { { "found", false }, { "unavailable", true } };
+
+            AutomationElement win = RequireWindow(a);
+            IntPtr h = new IntPtr(win.Current.NativeWindowHandle);
+            if (Native.IsIconic(h))
+                throw new AxonError("window_minimized", "Target window is minimized.", "Focus it first.");
+            Native.RECT rr;
+            if (!Native.GetWindowRect(h, out rr))
+                throw new AxonError("window_rect_failed", "Could not read window bounds.", null);
+
+            Native.RECT vf = Native.VisibleFrame(h, rr);
+            int left = vf.Left, top = vf.Top, right = vf.Right, bottom = vf.Bottom;
+            // Expand union to include any open popups/menus of this process hanging past window edges.
+            List<IntPtr> popups = FindOpenPopupWindows(h);
+            for (int i = 0; i < popups.Count; i++)
+            {
+                Native.RECT pr;
+                if (Native.GetWindowRect(popups[i], out pr) && pr.Right > pr.Left && pr.Bottom > pr.Top)
+                {
+                    if (pr.Left < left) left = pr.Left;
+                    if (pr.Top < top) top = pr.Top;
+                    if (pr.Right > right) right = pr.Right;
+                    if (pr.Bottom > bottom) bottom = pr.Bottom;
+                }
+            }
+            Rectangle vs = SystemInformation.VirtualScreen;
+            left = Math.Max(vs.Left, left); top = Math.Max(vs.Top, top);
+            right = Math.Min(vs.Right, right); bottom = Math.Min(vs.Bottom, bottom);
+            Rectangle region = new Rectangle(left, top, right - left, bottom - top);
+            if (region.Width <= 4 || region.Height <= 4)
+                return new Dictionary<string, object> { { "found", false } };
+
+            object[] na = Get(a, "near") as object[];
+            int[] near = (na != null && na.Length >= 2) ? new int[] { Int(na[0], 0), Int(na[1], 0) } : null;
+            List<ScreenOcr.SpanHit> rawHits;
+            using (Bitmap full = new Bitmap(region.Width, region.Height, PixelFormat.Format24bppRgb))
+            {
+                Native.RECT unionR = new Native.RECT { Left = left, Top = top, Right = right, Bottom = bottom };
+                bool unobscured = Native.IsUnobscured(h, unionR);
+                if (unobscured)
+                {
+                    using (Graphics g = Graphics.FromImage(full))
+                        g.CopyFromScreen(region.Location, Point.Empty, region.Size);
+                    if (!Native.IsUnobscured(h, unionR)) unobscured = false;
+                }
+                if (!unobscured)
+                {
+                    if (popups.Count > 0)
+                        throw new AxonError("window_capture_unavailable", "Target window or open menu is covered by another application.", "Bring the target app forward first.");
+                    bool printed = false;
+                    try
+                    {
+                        using (Graphics g = Graphics.FromImage(full))
+                        {
+                            g.Clear(Color.Black);
+                            IntPtr hdc = g.GetHdc();
+                            Native.SetViewportOrgEx(hdc, rr.Left - region.X, rr.Top - region.Y, IntPtr.Zero);
+                            try { printed = Native.PrintWindow(h, hdc, 0x00000002); }
+                            finally { g.ReleaseHdc(hdc); }
+                        }
+                        if (printed && IsBlank(full)) printed = false;
+                    }
+                    catch { printed = false; }
+                    if (!printed)
+                        throw new AxonError("window_capture_unavailable", "Target window is covered and could not render private capture.", "Bring the target app forward first.");
+                }
+                rawHits = ScreenOcr.FindMatches(full, query);
+            }
+            if (rawHits.Count == 0)
+                return new Dictionary<string, object> { { "found", false } };
+
+            // Filter hits whose center belongs to the target window or its own popups, and dedupe overlapping boxes.
+            List<ScreenOcr.SpanHit> valid = new List<ScreenOcr.SpanHit>();
+            int bestScore = 0;
+            for (int i = 0; i < rawHits.Count; i++)
+            {
+                ScreenOcr.SpanHit c = rawHits[i];
+                int cx = region.X + (int)Math.Round(c.X + c.W * 0.5);
+                int cy = region.Y + (int)Math.Round(c.Y + c.H * 0.5);
+                Native.POINT pt = new Native.POINT { X = cx, Y = cy };
+                IntPtr hitHwnd = Native.WindowFromPoint(pt);
+                if (hitHwnd != IntPtr.Zero && !Overlay.IsAnyOverlayWindow(hitHwnd) && !Native.SameAppPopupWindow(h, hitHwnd))
+                    continue;
+                bool dup = false;
+                for (int j = 0; j < valid.Count; j++)
+                {
+                    int ox = region.X + (int)Math.Round(valid[j].X + valid[j].W * 0.5);
+                    int oy = region.Y + (int)Math.Round(valid[j].Y + valid[j].H * 0.5);
+                    if (Math.Abs(cx - ox) <= 10 && Math.Abs(cy - oy) <= 8)
+                    {
+                        if (c.Score > valid[j].Score) valid[j] = c;
+                        dup = true; break;
+                    }
+                }
+                if (!dup)
+                {
+                    valid.Add(c);
+                    if (c.Score > bestScore) bestScore = c.Score;
+                }
+            }
+            if (valid.Count == 0)
+                return new Dictionary<string, object> { { "found", false } };
+
+            List<ScreenOcr.SpanHit> topTier = new List<ScreenOcr.SpanHit>();
+            for (int i = 0; i < valid.Count; i++)
+                if (valid[i].Score >= bestScore - 6) topTier.Add(valid[i]);
+
+            ScreenOcr.SpanHit chosen = null;
+            if (topTier.Count == 1) chosen = topTier[0];
+            else if (near != null && near.Length == 2)
+            {
+                double d1 = 1e18, d2 = 1e18;
+                ScreenOcr.SpanHit c1 = null;
+                for (int i = 0; i < topTier.Count; i++)
+                {
+                    double cx = region.X + topTier[i].X + topTier[i].W * 0.5;
+                    double cy = region.Y + topTier[i].Y + topTier[i].H * 0.5;
+                    double d = Math.Sqrt((cx - near[0]) * (cx - near[0]) + (cy - near[1]) * (cy - near[1]));
+                    if (d < d1) { d2 = d1; d1 = d; c1 = topTier[i]; }
+                    else if (d < d2) d2 = d;
+                }
+                if (c1 != null && d1 <= 680 && d1 + 70 < d2) chosen = c1;
+            }
+
+            if (chosen == null)
+            {
+                List<object> cands = new List<object>();
+                for (int i = 0; i < Math.Min(6, topTier.Count); i++)
+                {
+                    int cx = region.X + (int)Math.Round(topTier[i].X + topTier[i].W * 0.5);
+                    int cy = region.Y + (int)Math.Round(topTier[i].Y + topTier[i].H * 0.5);
+                    cands.Add(new Dictionary<string, object> { { "text", topTier[i].Text }, { "point", new int[] { cx, cy } } });
+                }
+                return new Dictionary<string, object> { { "found", false }, { "ambiguous", true }, { "candidates", cands } };
+            }
+
+            int sx = region.X + (int)Math.Round(chosen.X + chosen.W * 0.5);
+            int sy = region.Y + (int)Math.Round(chosen.Y + chosen.H * 0.5);
+            return new Dictionary<string, object>
+            {
+                { "found", true },
+                { "text", chosen.Text },
+                { "score", chosen.Score },
+                { "point", new int[] { sx, sy } },
+                { "rect", new int[] { region.X + (int)Math.Round(chosen.X), region.Y + (int)Math.Round(chosen.Y), Math.Max(1, (int)Math.Round(chosen.W)), Math.Max(1, (int)Math.Round(chosen.H)) } }
+            };
         }
 
         // A window that rendered itself as one flat colour drew nothing: some

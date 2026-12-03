@@ -50,8 +50,8 @@ If `paused:true` or `state: paused` (including idle-guard Pause), wait for the h
 | Command | Named arguments |
 | --- | --- |
 | `launch` | `--app EXE_OR_BUNDLE --observe --reason TEXT [--item ...] [--thought TEXT]` |
-| `snapshot` | `--hwnd H --reason TEXT [--item ...] [--thought TEXT] [--query TEXT] [--max-nodes 500] [--image]` |
-| `click` | `--hwnd H --observation-id F --name TEXT --role Button --risk routine --reason TEXT [--item ...] [--thought TEXT] [--image]`; or `--index N` |
+| `snapshot` | `--hwnd H --reason TEXT [--ocr] [--item ...] [--thought TEXT] [--query TEXT] [--max-nodes 500] [--image]` |
+| `click` | `--hwnd H --observation-id F --name TEXT [--role Button] \| --ocr TEXT [--near X,Y] \| --index N --risk routine --reason TEXT [--item ...] [--thought TEXT]` |
 | `click` (pixels) | `--hwnd H --observation-id F --x X --y Y --risk routine --reason TEXT [--item ...] [--thought TEXT] [--image]` |
 | `move` | `--hwnd H --observation-id F --x X --y Y --risk routine --reason TEXT` |
 | `drag` | `--hwnd H --observation-id F --from X,Y --to X,Y --risk routine --reason TEXT` |
@@ -70,9 +70,9 @@ If `paused:true` or `state: paused` (including idle-guard Pause), wait for the h
 | `close_window` | `--hwnd H --reason TEXT` |
 | `pause`, `resume`, `end`, `status` | No arguments |
 
-- **Tree first.** Read `tree` first; open `image.path` (`read_file`) only for pixels, visual claims, or when the tree cannot answer. Pixel targets require a fresh viewed image; add `--image` when needed.
+- **Tree first.** Read `tree` first; `BLIND TREE`/DAW/canvas apps auto-run 1:1 native OCR (`snapshot --ocr` forces it). Pixel targets require a fresh viewed image; add `--image` when needed.
 - Every action consumes its `observation_id` and returns a **fresh frame and tree**—use it directly.
-- **Chain multi-step UI sequences before thinking.** Batch menus, dropdowns, shortcuts and forms in one `chain` (1–24 `--step` groups); popup menus index under the same `hwnd`.
+- **Never pause mid-menu: chain unseen dropdowns, tabs & submenus in one `chain`.** In known apps, never open a menu/dropdown/tab and stop to screenshot: chain trigger -> `--step sleep --ms 80` -> `--step click --ocr 'Item'` (or `--name 'Item'`, which fuzzy-matches `...`/shortcuts/roles and falls back to live OCR) in one `chain`.
 - For dozens to hundreds of steps, compute the steps with a script, then run them with `plan`, never one `run` per turn.
 - Never publish twice after confirmation, guess an `observation_id`/index/pixel across layout changes, or replay after `delivery_unknown:true`.
 
@@ -85,13 +85,13 @@ Examples (use values from fresh observation):
 {{DESKTOP_COMMAND}} click --hwnd 123 --observation-id FRAME --name Settings --role Button --risk routine --reason 'Open config' --item 'done:Snapshot toolbar — read controls' --item 'done:Click Settings — open config dialog' --item 'in_progress:Pick PNG — set format' --item 'pending:Click Export — save file' --thought 'Settings open -> picking PNG'
 {{DESKTOP_COMMAND}} run --hwnd 123 --observation-id FRAME --reason 'Import, start and wait' --step click --name 'Choose files' --role Button --risk routine --step file_dialog --path 'OBSERVED_FILE_PATH' --action open --entry-method clipboard --settle-ms 600 --step click --name Start --role Button --risk routine --step wait --until 'Done' --timeout-ms 30000
 {{DESKTOP_COMMAND}} set_value --hwnd 123 --observation-id FRAME --index 9 --text 'Sample' --risk routine --reason 'Set the observed field'
-{{DESKTOP_COMMAND}} chain --hwnd 123 --observation-id FRAME --reason 'Open File -> Export -> PNG' --thought 'Menu closed -> clicking File, Export, PNG' --step click --name File --role MenuItem --step sleep --ms 80 --step click --name Export --role MenuItem --step sleep --ms 80 --step click --name PNG --role MenuItem
+{{DESKTOP_COMMAND}} chain --hwnd 123 --observation-id FRAME --reason 'Open PATTERNS -> Clone in one shot' --thought 'Clicking PATTERNS menu then Clone via live OCR' --step click --ocr PATTERNS --step sleep --ms 80 --step click --ocr Clone
 {{DESKTOP_COMMAND}} run --hwnd 123 --observation-id FRAME --reason 'Pick a colour and draw two curves' --step click --name Green --role ListItem --risk routine --step drag --points '[[300,500],[360,470],[430,480],[500,450]]' --risk routine --step drag --points '[[300,560],[380,530],[460,545]]' --risk routine
 ```
 
 ## Where the rest lives
 
-These are packaged operating guidance, not a reason to explore source files. Read only the file the situation names.
+Read only the file the situation names.
 
 | When | Read |
 | --- | --- |

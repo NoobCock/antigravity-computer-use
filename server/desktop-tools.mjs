@@ -10,16 +10,17 @@ const taskStepSchema={type:'object',properties:{title:{type:'string',minLength:1
 const taskArraySchema={type:'array',minItems:1,maxItems:24,items:taskStepSchema};
 const taskItemArray={type:'array',minItems:1,maxItems:24,items:{type:'string',minLength:1,maxLength:220}};
 const hudFields={thought:thoughtField,tasks:taskArraySchema,item:taskItemArray};
-const target={hwnd:num,observation_id:str,index:num,name:selectorText,role:selectorText,automation_id:selectorText,x:num,y:num,risk:{type:'string',enum:['routine','sensitive'],default:'sensitive'},reason:str,...hudFields,observe:{type:'object',properties:{with_image:bool,query:str,max_nodes:nodeCount,settle_ms:settle},additionalProperties:false}};
+const nearPair={type:'array',items:num,minItems:2,maxItems:2};
+const target={hwnd:num,observation_id:str,index:num,name:selectorText,role:selectorText,automation_id:selectorText,ocr:selectorText,near:nearPair,x:num,y:num,risk:{type:'string',enum:['routine','sensitive'],default:'sensitive'},reason:str,...hudFields,observe:{type:'object',properties:{with_image:bool,ocr:bool,query:str,max_nodes:nodeCount,settle_ms:settle},additionalProperties:false}};
 const tool=(name,description,properties={},required=[])=>({name,description,inputSchema:{type:'object',properties,required,additionalProperties:false}});
 export const MAX_CHAIN_STEPS=24;
 export const TOOLS=[
  tool('computer_apps','List desktop apps and opaque window handles. Set include_hidden to discover minimized windows and apps on other virtual desktops; do not confuse them with closed apps.',{include_hidden:bool}),
  tool('computer_grant','Select application instance for this task under the host permission policy. Native identity checks apply; model approval flags are rejected.',{hwnd:num,reason:str},['hwnd','reason']),
  tool('computer_request_access','Ask the human to approve up to 8 apps for this task, one local dialog each. Returns the access tier of each app: full, or click for terminals and IDEs (left click and scroll only). Input goes only to approved apps. Stop revokes every approval.',{hwnds:{type:'array',items:num,minItems:1,maxItems:8},reason:str},['hwnds','reason']),
- tool('computer_snapshot','Observe accessibility controls and screenshot. Returns one-use observation_id. Literal query matches include their child controls, preserving indexes/offscreen state. Optional settle_ms waits up to2seconds before reading an animating UI; never repeats input.',{hwnd:num,with_image:bool,max_width:{...num,minimum:100,maximum:1400},max_nodes:nodeCount,query:str,settle_ms:settle,reason:str,...hudFields},['hwnd']),
+ tool('computer_snapshot','Observe accessibility controls and screenshot. Returns one-use observation_id. Set ocr:true on custom-drawn/DAW/canvas UIs to extract clickable screen text (@x,y); runs automatically on blind/sparse trees.',{hwnd:num,with_image:bool,ocr:bool,max_width:{...num,minimum:100,maximum:1400},max_nodes:nodeCount,query:str,settle_ms:settle,reason:str,...hudFields},['hwnd']),
  tool('computer_move','Move the real pointer to screenshot pixels without clicking; use to hover and inspect.',{...target},['hwnd','observation_id','x','y','reason']),
- tool('computer_click','Click an index, uniquely observed exact name/role/automation_id, or screenshot pixels. Clicks move the real cursor by default; physical:false explicitly requests a semantic action for an indexed control. Names resolve only in the current observation; ambiguity refuses. Pixel clicks always move the cursor; park_cursor:true puts it back where it was after the click, so hover menus close before the next screenshot.',{...target,button:{type:'string',enum:['left','right','middle']},clicks:{...num,minimum:1,maximum:3},physical:bool,park_cursor:bool},['hwnd','observation_id','reason']),
+ tool('computer_click','Click an index, observed name/role/automation_id, live screen text via ocr (works even on custom-drawn menus/dropdowns/tabs with no UIA tree; optional near:[x,y] disambiguates popups), or screenshot pixels.',{...target,button:{type:'string',enum:['left','right','middle']},clicks:{...num,minimum:1,maximum:3},physical:bool,park_cursor:bool},['hwnd','observation_id','reason']),
  tool('computer_type','Type up to 400 UTF-16 units into the observed focus/element. For larger text use explicit paste and verify the result.',{...target,text:{...str,maxLength:400}},['hwnd','observation_id','text','reason']),
  tool('computer_paste','Explicit clipboard operation: paste text into the observed editor, then restore saved clipboard formats unless another app changed it. Verify actual contents afterward.',{...target,text:{...str,maxLength:20000}},['hwnd','observation_id','text','reason']),
  tool('computer_set_value','Set an observed field by index or exact unique name/role/automation_id. Supply exactly one of text or numeric value. Inspect the result.',{...target,text:str,value:{type:'number'}},['hwnd','observation_id','reason']),
@@ -84,13 +85,16 @@ function validateArgs(name,args){
  if(name==='computer_set_value'&&(Object.hasOwn(args,'text')===Object.hasOwn(args,'value')))throw new Error('Supply exactly one of text or value');
  const pixel=Object.hasOwn(args,'x')||Object.hasOwn(args,'y');
  const named=['name','role','automation_id'].some(k=>Object.hasOwn(args,k));
+ const ocrTarget=typeof args.ocr==='string'&&name!=='computer_snapshot';
  if(pixel&&(!Object.hasOwn(args,'x')||!Object.hasOwn(args,'y')))throw new Error('Supply both x and y for a pixel target');
  if(pixel&&Object.hasOwn(args,'index'))throw new Error('Supply an accessibility index or screenshot coordinates, not both');
  if(named&&(pixel||Object.hasOwn(args,'index')))throw new Error('Do not mix exact observed names with index or pixel targeting');
- if(['computer_click','computer_scroll','computer_set_value'].includes(name)&&!pixel&&!named&&!Object.hasOwn(args,'index'))throw new Error('Supply an observed index, unique exact name/role/id, or allowed screenshot coordinates');
- if(name==='computer_set_value'&&pixel)throw new Error('Set value requires an observed accessible control');
- if(name==='computer_move'&&named)throw new Error('Move uses screenshot coordinates');
- if(name==='computer_drag'&&(pixel||named||Object.hasOwn(args,'index')))throw new Error('Drag uses only from/to screenshot coordinates');
+ if(ocrTarget&&(pixel||Object.hasOwn(args,'index')||Object.hasOwn(args,'name')||Object.hasOwn(args,'automation_id')))throw new Error('Do not mix --ocr text targeting with name, automation_id, index or pixel coordinates');
+ if(['computer_click','computer_scroll'].includes(name)&&!pixel&&!named&&!ocrTarget&&!Object.hasOwn(args,'index'))throw new Error('Supply an observed index, unique exact name/role/id, --ocr text, or allowed screenshot coordinates');
+ if(name==='computer_set_value'&&!pixel&&!named&&!Object.hasOwn(args,'index'))throw new Error('Supply an observed index, unique exact name/role/id, or allowed screenshot coordinates');
+ if(name==='computer_set_value'&&(pixel||ocrTarget))throw new Error('Set value requires an observed accessible control');
+ if(name==='computer_move'&&(named||ocrTarget))throw new Error('Move uses screenshot coordinates');
+ if(name==='computer_drag'&&(pixel||named||ocrTarget||Object.hasOwn(args,'index')))throw new Error('Drag uses only from/to screenshot coordinates');
 }
 export async function call(r,name,a){
  validate(name,a);
@@ -136,7 +140,7 @@ export async function call(r,name,a){
     const fastSettle=isChain&&!isLast&&!Object.hasOwn(rest.observe||{},'settle_ms')?{settle_ms:['move','drag'].includes(kind)?0:(a.settle_ms??35)}:{};
     args.observe={with_image:isLast,...fastSettle,...rest.observe,...((!isChain&&nextPixel)||a.images==='all'?{with_image:true}:{})};
    }else if(n==='computer_sleep'&&!Object.hasOwn(args,'with_image')){
-    args.with_image=a.images==='all'||isLast;
+    args.with_image=a.images==='all'||isLast||(!isChain&&nextPixel);
    }
    const pureFollowing=nextPixel&&!['index','name','role','automation_id'].some(k=>Object.hasOwn(following,k));
    if(kind==='drag'&&pureFollowing&&properties.observe&&!Object.hasOwn(rest.observe||{},'settle_ms'))args.observe.settle_ms=0;

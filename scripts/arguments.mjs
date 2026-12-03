@@ -22,6 +22,7 @@ export function parseArguments(schema,words,{read=readText,defaultImage=false}={
   let key=flag.replaceAll('-','_'),nested=false,forced;
   if(flag==='image'||flag==='no-image'){key='with_image';forced=flag==='image';}
   if(flag==='task-item')key='item';
+  if((flag==='find'||flag==='text-match')&&properties.ocr)key='ocr';
   if((key==='text_file'||key==='steps_file')){
    const target=key==='text_file'?'text':'steps';if(!properties[target])bad('--'+flag+' is not valid for this command.');
    if(seen.has(target))bad('Duplicate argument '+target+'.');seen.add(target);
