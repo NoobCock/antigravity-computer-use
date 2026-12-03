@@ -777,7 +777,8 @@ export class Runtime {
     if(w.minimized)failWindowState('window_minimized','Target is minimized. Focus it, then take a fresh observation.',true);
     if(w.hidden)failWindowState('window_hidden','Target application is hidden. Focus it once, then take a fresh observation.',true);
     if(args.require_native_budget===true&&Number.isFinite(args.native_snapshot_deadline)&&performance.now()>=args.native_snapshot_deadline)fail('wait_observation_timeout','The wait budget expired before the snapshot could start. Inspect the app; do not replay prior input.');
-    this.guardian.send({op:'activity',action:'observe',hwnd:handle,...Runtime.prototype.glowTarget.call(this,w),...Runtime.prototype.hostLabel.call(this)});
+    const obsThought=(typeof args.thought==='string'&&args.thought.trim()?args.thought.trim():(this.latestThought||String(args.reason||'').trim())).slice(0,220);
+    this.guardian.send({op:'activity',action:'observe',hwnd:handle,...(obsThought?{thought:obsThought}:{}),...Runtime.prototype.glowTarget.call(this,w),...Runtime.prototype.hostLabel.call(this)});
     const metadata={...this.stamp(),hwnd:handle,__pid:w.pid,__started:w.started};
     const query=String(args.query||'').trim().toLowerCase();
     // Query the larger bounded tree before filtering; a compact reply must not
@@ -1069,7 +1070,8 @@ export class Runtime {
     const generation=this.generation,handle=Number(args.hwnd);
     const count=Math.min(10,Math.max(2,Math.floor(Number(args.frames)||5))),interval=Math.min(1000,Math.max(50,Math.floor(Number(args.interval_ms)||200)));
     const maxWidth=Math.min(args.max_width||800,targetImageSize(w.rect[2],w.rect[3])[0]);
-    this.guardian.send({op:'activity',action:'observe',hwnd:handle,...Runtime.prototype.glowTarget.call(this,w),...Runtime.prototype.hostLabel.call(this)});
+    const obsThought=(typeof args.thought==='string'&&args.thought.trim()?args.thought.trim():(this.latestThought||String(args.reason||'').trim())).slice(0,220);
+    this.guardian.send({op:'activity',action:'observe',hwnd:handle,...(obsThought?{thought:obsThought}:{}),...Runtime.prototype.glowTarget.call(this,w),...Runtime.prototype.hostLabel.call(this)});
     try{await this.guardian.request({op:'capture'});}
     catch(error){if(error.code==='guardian_request_timeout')fail('capture_preparation_timeout','Capture preparation timed out; Stop was attempted but is unconfirmed. Inspect status; do not replay input.');throw error;}
     const frames=[],start=performance.now();

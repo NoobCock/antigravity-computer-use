@@ -74,7 +74,10 @@ namespace Axon
         [DllImport("user32.dll", CharSet = CharSet.Auto)] static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
         [StructLayout(LayoutKind.Sequential)] struct MONITORINFO { public int cbSize; public NRECT rcMonitor; public NRECT rcWork; public uint dwFlags; }
         const uint WM_SNAP_PTR = 0x8001;
-        const uint SWP_FAST_MOVE = 0x0001 | 0x0004 | 0x0008 | 0x0010 | 0x0200 | 0x0400; // NOSIZE|NOZORDER|NOREDRAW|NOACTIVATE|NOOWNERZORDER|NOSENDCHANGING
+        static readonly IntPtr HwndTopMost = new IntPtr(-1);
+        // Never pass SWP_NOREDRAW (0x0008) here: win32k updates rcWindow without moving the DWM sprite. Nice invisible wallhack, idiot.
+        const uint SWP_FAST_MOVE = 0x0001 | 0x0010 | 0x0200; // NOSIZE|NOACTIVATE|NOOWNERZORDER (+ HwndTopMost)
+        const uint SWP_FAST_MOVE_NOZ = 0x0001 | 0x0004 | 0x0010 | 0x0200; // + NOZORDER for non-topmost GlowStrip
         [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attribute, out NRECT value, int size);
         [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attribute, out int value, int size);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateWaitableTimerExW(IntPtr attributes, string name, uint flags, uint access);
@@ -140,7 +143,8 @@ namespace Axon
         static volatile bool _ready, _captionReady;
         static volatile int _ptrX, _ptrY;
         static int _cursorQueued, _captionQueued;
-        static volatile bool _cursorFollowing, _captionFollowing, _captionHasNote;
+        static volatile bool _cursorFollowing, _captionFollowing, _captionHasNote, _captionVis;
+        static volatile string _captionText = "";
         static IntPtr _markerHwnd, _bannerHwnd, _cursorHwnd, _captionHwnd;
         static IntPtr[] _glowHwnds = new IntPtr[0];
         static IntPtr[] OwnWindows() {
@@ -248,6 +252,21 @@ namespace Axon
             foreach (IntPtr strip in _glowHwnds) if (h == strip) return true;
             return false;
         }
+        internal static bool CaptionVisible
+        {
+            get { IntPtr h = _captionHwnd; return _captionVis && h != IntPtr.Zero && IsWindowVisible(h); }
+        }
+        internal static string CaptionText { get { return _captionText ?? ""; } }
+        internal static int[] CaptionBounds
+        {
+            get
+            {
+                IntPtr h = _captionHwnd;
+                NRECT r;
+                if (h == IntPtr.Zero || !GetWindowRect(h, out r)) return null;
+                return new int[] { r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top };
+            }
+        }
         internal static void SetPointerNote(string thought, string act) {
             if (!Enabled || _caption == null || !_captionReady) return;
             try { _caption.BeginInvoke((MethodInvoker)delegate { if (_caption != null) _caption.UpdateNote(thought, act); }); } catch { }
@@ -255,6 +274,10 @@ namespace Axon
         internal static void ClearPointerNote() {
             if (_caption == null || !_captionReady) return;
             try { _caption.BeginInvoke((MethodInvoker)delegate { if (_caption != null) _caption.ClearNote(); }); } catch { }
+        }
+        internal static void RestoreAfterCapture() {
+            if (!Enabled || _caption == null || !_captionReady) return;
+            try { _caption.Invoke((MethodInvoker)delegate { if (_caption != null) _caption.RestoreNow(); }); } catch { }
         }
 
         // Every overlay window carries a window property naming it as ours, so
@@ -419,12 +442,13 @@ namespace Axon
                 _caption = new CaptionForm(); _caption.CreateControl(); _captionHwnd = _caption.Handle;
                 Exclude(_captionHwnd); Mark(_captionHwnd);
                 _captionReady = true;
-                Application.Run(_caption);
+                Application.Run(); // don't pass _caption here or WinForms forces Visible=true at (-10000,-10000) with a null HBITMAP
             }
             catch { }
             finally
             {
-                _captionReady = false; _captionFollowing = false; _captionHwnd = IntPtr.Zero;
+                _captionReady = false; _captionFollowing = false; _captionVis = false; _captionHwnd = IntPtr.Zero;
+                if (_caption != null) { try { _caption.Dispose(); } catch { } _caption = null; }
             }
         }
 
@@ -598,8 +622,8 @@ namespace Axon
             FollowToCurrentDesktop();
             System.Threading.Interlocked.Exchange(ref _lastActiveTicks, DateTime.UtcNow.Ticks);
             if (!Enabled || _banner == null) return;
-            if (Environment.GetEnvironmentVariable("AGCU_GUARDIAN") == "1" && _caption != null && _captionReady && _captionHasNote && !_captionFollowing)
-                try { _caption.BeginInvoke((MethodInvoker)delegate { _caption.FollowRealCursor(); }); } catch { }
+            if (Environment.GetEnvironmentVariable("AGCU_GUARDIAN") == "1" && _caption != null && _captionReady && _captionHasNote && (!_captionFollowing || !_captionVis))
+                try { _caption.BeginInvoke((MethodInvoker)delegate { if (_caption != null) _caption.FollowRealCursor(); }); } catch { }
             try
             {
                 _banner.BeginInvoke((MethodInvoker)delegate
@@ -843,7 +867,7 @@ namespace Axon
             {
                 if (_hasFastPos && _fastX == x && _fastY == y) return;
                 _fastX = x; _fastY = y; _hasFastPos = true;
-                if (IsHandleCreated) SetWindowPos(Handle, IntPtr.Zero, x, y, 0, 0, SWP_FAST_MOVE); // raw sprite move, fuck WinForms SetBoundsCore
+                if (IsHandleCreated) SetWindowPos(Handle, TopMost ? HwndTopMost : IntPtr.Zero, x, y, 0, 0, TopMost ? SWP_FAST_MOVE : SWP_FAST_MOVE_NOZ);
             }
             protected void PlaceAt(int x, int y) { _fastX = x; _fastY = y; _hasFastPos = true; Location = new Point(x, y); Push(); }
             // A move alone: the picture is already there, so nothing is uploaded.
@@ -1721,7 +1745,7 @@ namespace Axon
         {
             readonly System.Windows.Forms.Timer _tick, _pollFallback;
             string _thought = "", _act = "", _shown = "";
-            bool _shownAct, _wantAct, _active, _hasMon;
+            bool _shownAct, _wantAct, _active, _hasMon, _allowShow, _capHidden;
             DateTime _actUntil = DateTime.MinValue, _swappedAt = DateTime.MinValue;
             float _s = 1f, _dipW = 96f, _dipH = 26f;
             int _surfW = 96, _surfH = 26;
@@ -1743,21 +1767,29 @@ namespace Axon
                 };
             }
 
+            protected override void SetVisibleCore(bool value)
+            {
+                base.SetVisibleCore(value && _allowShow && !_capHidden);
+                _captionVis = Visible;
+            }
+
             protected override void WndProc(ref Message m)
             {
                 if (m.Msg == (int)WM_SNAP_PTR)
                 {
                     // Reset flag BEFORE reading _ptrX/_ptrY so concurrent hook writes are never dropped.
                     Interlocked.Exchange(ref _captionQueued, 0);
-                    if (_active && Visible) FastSnap(_ptrX, _ptrY);
+                    if (_active && Visible && !_capHidden) FastSnap(_ptrX, _ptrY);
                     return;
                 }
                 if (m.Msg == 0x007E || m.Msg == 0x02E0) _hasMon = false;
                 base.WndProc(ref m);
             }
 
-            void RefreshMonitor(int cx, int cy)
+            bool RefreshMonitorIfNeeded(int cx, int cy)
             {
+                if (_hasMon && cx >= _monBounds.Left && cx < _monBounds.Right && cy >= _monBounds.Top && cy < _monBounds.Bottom)
+                    return false;
                 IntPtr mon = MonitorFromPoint(new NPOINT(cx, cy), 2);
                 MONITORINFO mi = new MONITORINFO();
                 mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
@@ -1774,13 +1806,12 @@ namespace Axon
                 }
                 uint dx, dy;
                 float sc = (mon != IntPtr.Zero && GetDpiForMonitor(mon, 0, out dx, out dy) == 0 && dx > 0) ? (dx / 96f) : 1f;
-                if (Math.Abs(sc - _s) > 0.01f) { _s = sc; _shown = ""; Sync(); }
+                if (Math.Abs(sc - _s) > 0.01f) { _s = sc; return true; }
+                return false;
             }
 
             void ComputePlacement(int cx, int cy, out int x, out int y)
             {
-                if (!_hasMon || cx < _monBounds.Left || cx >= _monBounds.Right || cy < _monBounds.Top || cy >= _monBounds.Bottom)
-                    RefreshMonitor(cx, cy);
                 int ox = (int)(18f * _s + 0.5f), oy = (int)(20f * _s + 0.5f), pad = (int)(8f * _s + 0.5f);
                 x = cx + ox; y = cy + oy;
                 if (x + _surfW > _monWork.Right - pad) x = cx - _surfW - (int)(12f * _s + 0.5f);
@@ -1793,7 +1824,8 @@ namespace Axon
 
             internal void FastSnap(int cx, int cy)
             {
-                if (!IsHandleCreated || _shown.Length == 0) return;
+                if (!IsHandleCreated || _shown.Length == 0 || _capHidden) return;
+                if (RefreshMonitorIfNeeded(cx, cy)) { _shown = ""; Sync(); return; }
                 int x, y;
                 ComputePlacement(cx, cy, out x, out y);
                 FastMove(x, y);
@@ -1811,7 +1843,7 @@ namespace Axon
                 _captionHasNote = hasAny;
                 if (hasAny)
                 {
-                    _active = true; _captionFollowing = true;
+                    _active = true; _captionFollowing = !_capHidden;
                     if (!_tick.Enabled) _tick.Start();
                     if (!Presence.HooksOk && !_pollFallback.Enabled) _pollFallback.Start();
                 }
@@ -1820,8 +1852,9 @@ namespace Axon
 
             internal void ClearNote()
             {
-                _thought = ""; _act = ""; _shown = ""; _active = false;
-                _captionHasNote = false; _captionFollowing = false;
+                _thought = ""; _act = ""; _shown = ""; _captionText = "";
+                _active = false; _allowShow = false;
+                _captionHasNote = false; _captionFollowing = false; _captionVis = false;
                 _tick.Stop(); _pollFallback.Stop();
                 if (Visible) Hide();
             }
@@ -1829,27 +1862,42 @@ namespace Axon
             internal void FollowRealCursor()
             {
                 if (_thought.Length == 0 && _act.Length == 0) return;
-                _active = true; _captionFollowing = true;
+                _capHidden = false; _active = true; _captionFollowing = true;
                 if (!_tick.Enabled) _tick.Start();
                 if (!Presence.HooksOk && !_pollFallback.Enabled) _pollFallback.Start();
+                if (!Visible) _shown = "";
                 Sync();
             }
 
             internal void SuspendFollow()
             {
-                _active = false; _captionFollowing = false;
+                _active = false; _allowShow = false; _captionFollowing = false; _captionVis = false;
                 _tick.Stop(); _pollFallback.Stop();
                 if (Visible) Hide();
             }
 
             internal void HideNow()
             {
+                _capHidden = true; _captionFollowing = false; _captionVis = false;
                 if (Visible) Hide();
+            }
+
+            internal void RestoreNow()
+            {
+                if (!_capHidden) return;
+                _capHidden = false;
+                if (_thought.Length > 0 || _act.Length > 0)
+                {
+                    _active = true; _shown = "";
+                    if (!_tick.Enabled) _tick.Start();
+                    if (!Presence.HooksOk && !_pollFallback.Enabled) _pollFallback.Start();
+                    Sync();
+                }
             }
 
             void Step()
             {
-                if (!_active) return;
+                if (!_active || _capHidden) return;
                 if (!Presence.HooksOk && !_pollFallback.Enabled) _pollFallback.Start();
                 DateTime now = DateTime.UtcNow;
                 bool hasAct = _act.Length > 0 && now < _actUntil;
@@ -1864,20 +1912,19 @@ namespace Axon
 
             void Sync()
             {
-                if (!_active) { _captionFollowing = false; if (Visible) Hide(); return; }
+                if (!_active || _capHidden) { _captionFollowing = false; _captionVis = false; if (Visible) Hide(); return; }
                 bool hasAct = _act.Length > 0 && DateTime.UtcNow < _actUntil;
                 bool useAct = hasAct && (_thought.Length == 0 || _wantAct);
                 string next = useAct ? _act : _thought;
-                if (next.Length == 0) { _captionFollowing = false; if (Visible) Hide(); return; }
+                if (next.Length == 0) { _captionFollowing = false; _captionVis = false; _captionText = ""; if (Visible) Hide(); return; }
                 _captionFollowing = true;
                 NPOINT p;
                 if (!GetCursorPos(out p)) { p.X = _ptrX; p.Y = _ptrY; }
                 else { _ptrX = p.X; _ptrY = p.Y; }
-                if (!_hasMon || p.X < _monBounds.Left || p.X >= _monBounds.Right || p.Y < _monBounds.Top || p.Y >= _monBounds.Bottom)
-                    RefreshMonitor(p.X, p.Y);
-                if (next != _shown || useAct != _shownAct || !Visible)
+                bool dpiChanged = RefreshMonitorIfNeeded(p.X, p.Y);
+                if (dpiChanged || next != _shown || useAct != _shownAct || !Visible)
                 {
-                    _shown = next; _shownAct = useAct;
+                    _shown = next; _shownAct = useAct; _captionText = next;
                     using (Bitmap tmp = new Bitmap(1, 1))
                     using (Graphics g = Graphics.FromImage(tmp))
                     {
@@ -1889,10 +1936,21 @@ namespace Axon
                     int x, y;
                     ComputePlacement(p.X, p.Y, out x, out y);
                     _fastX = x; _fastY = y; _hasFastPos = true;
+                    _allowShow = true;
                     SetBounds(x, y, _surfW, _surfH);
-                    Alpha = 1f;
-                    Redraw();
-                    if (!Visible) { Show(); TopMost = true; }
+                    if (!Visible) Show();
+                    SetWindowPos(Handle, HwndTopMost, x, y, _surfW, _surfH, 0x0010 | 0x0040 | 0x0200);
+                    using (Bitmap surf = new Bitmap(_surfW, _surfH, PixelFormat.Format32bppPArgb))
+                    {
+                        using (Graphics g = Graphics.FromImage(surf))
+                        {
+                            g.Clear(Color.Transparent);
+                            g.ScaleTransform(_s, _s);
+                            DesktopVisuals.PointerTag(g, _shown, _dipW, _dipH, _shownAct, SystemInformation.HighContrast);
+                        }
+                        Overlay.Present(Handle, surf, x, y, 255);
+                    }
+                    _captionVis = Visible;
                 }
             }
 

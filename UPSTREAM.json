@@ -72,7 +72,7 @@
     {
       "path": "server/native/Overlay.cs",
       "upstream_sha256": "eaadd8bc72befd9f42aa214dbb1a3ba45f2e28d0c40ed3491ece4414280a4551",
-      "local_sha256": "b4c2b0fd4db5d0fc5acbc13b50645af118b5962b57455f8c33a97728f901a071",
+      "local_sha256": "e7de39736f6f8ee966f2174d330b5a038b6574fe8f4e7de1adbe7910414d27ab",
       "modified": true
     },
     {
@@ -264,7 +264,7 @@
     },
     {
       "path": "server/runtime.mjs",
-      "sha256": "5f34e53a6751a7bb7510ff0bfde9d54120512b5c5f622c02b1e4934425b39fbb"
+      "sha256": "b099a5e3a39d438297777eabe7008c5e7d38837935192aac69e567d3d02f7a56"
     },
     {
       "path": "server/mcp.mjs",
@@ -276,7 +276,7 @@
     },
     {
       "path": "server/native/Guardian.cs",
-      "sha256": "54d0f0f9a9ac4778682686945f401395898983d206a84108f0ed787baf2c6491"
+      "sha256": "5b2218377f311691fb97495de5c640301088875ad5b1c8b6f8e8fc099632edac"
     },
     {
       "path": "server/native/CursorSafety.cs",
@@ -312,7 +312,7 @@
     },
     {
       "path": "server/desktop-tools.mjs",
-      "sha256": "ac106e618f73e7e04140c41670b13178347702a6ec08c309dc6143307b88e071"
+      "sha256": "f3f61f591883880dad5dda2933ad60152974f15a8f1e0f757a005206b488337f"
     },
     {
       "path": "scripts/desktop.mjs",
@@ -968,7 +968,7 @@
     },
     {
       "path": "tests/fork-improvements.test.mjs",
-      "sha256": "047e69f9dab933bd0483daf78f982ea507a0f17f7dfa03306e2ab2dca4395c92"
+      "sha256": "5f587cb15de4b78ba6e05c4ac573d07ca0c2ea55519bafb06fcb06455efb01d4"
     }
   ],
   "external_files": [

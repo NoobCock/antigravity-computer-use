@@ -157,7 +157,8 @@ export async function call(r,name,a){
   }catch(e){throw e.code?e:invalid(e);}
   const completed=[];let last=null;let observation=a.observation_id;
   const hasBatchTasks=Array.isArray(a.tasks)||Array.isArray(a.item);
-  if((typeof a.thought==='string'||hasBatchTasks)&&typeof r.tasks==='function')await r.tasks({...(Array.isArray(a.tasks)?{steps:a.tasks}:{}),...(Array.isArray(a.item)?{item:a.item}:{}),...(typeof a.thought==='string'?{thought:a.thought}:{})});
+  const batchThought=typeof a.thought==='string'?a.thought:(!r.latestThought&&typeof a.reason==='string'&&a.reason.trim()?a.reason.trim():undefined);
+  if((batchThought!==undefined||hasBatchTasks)&&typeof r.tasks==='function')await r.tasks({...(Array.isArray(a.tasks)?{steps:a.tasks}:{}),...(Array.isArray(a.item)?{item:a.item}:{}),...(batchThought!==undefined?{thought:batchThought}:{})});
   if(!hasBatchTasks)r.hudTurnAge=(r.hudTurnAge||0)+1;
   r.batchDepth=(r.batchDepth||0)+1;
   if(isChain)r.chainingDepth=(r.chainingDepth||0)+1;

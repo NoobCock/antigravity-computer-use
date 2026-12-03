@@ -786,3 +786,41 @@ class OcrMenuTest {
     fs.rmSync(runtime.guardFile, {force: true});
   }
 });
+
+test('pointer caption HUD avoids SWP_NOREDRAW, survives capture/restore, and keeps fallback thought on snapshot/chain', async () => {
+  const overlaySrc = fs.readFileSync(path.resolve('server/native/Overlay.cs'), 'utf8');
+  const guardianSrc = fs.readFileSync(path.resolve('server/native/Guardian.cs'), 'utf8');
+  const swpLine = overlaySrc.split(/\r?\n/).find(l => l.includes('const uint SWP_FAST_MOVE ='));
+  assert.ok(swpLine && !swpLine.includes('0x0008'), 'SWP_FAST_MOVE must never include SWP_NOREDRAW (0x0008)');
+  assert.match(overlaySrc, /internal static void RestoreAfterCapture\(\)/);
+  assert.match(guardianSrc, /Overlay\.RestoreAfterCapture\(\)/);
+  assert.match(guardianSrc, /EffectivePointerThought\(\)/);
+
+  const {runtime, guardian} = makeMockRuntime({permissionMode: 'takeover', permanentTakeover: true});
+  const sent = [];
+  const origSend = guardian.send.bind(guardian);
+  guardian.send = m => { sent.push(m); return origSend(m); };
+  const origReq = guardian.request.bind(guardian);
+  guardian.request = async m => { if (m.op === 'tasks') sent.push(m); return origReq(m); };
+  guardian.capabilities = {idle_guard: true, task_hud: true, permanent_takeover: true, pause_resume: true};
+
+  try {
+    await runtime.ready();
+    const snap = await call(runtime, 'computer_snapshot', {hwnd: 77, with_image: true, reason: 'Inspect mixer rack'});
+    const obsMsg = sent.find(m => m.op === 'activity' && m.action === 'observe');
+    assert.equal(obsMsg?.thought, 'Inspect mixer rack', 'snapshot without --thought seeds pointer tag from reason');
+
+    sent.length = 0;
+    runtime.latestThought = '';
+    await call(runtime, 'computer_chain', {
+      hwnd: 77,
+      observation_id: snap.metadata.observation_id,
+      reason: 'Open File menu -> Save project',
+      steps: [{kind: 'sleep', ms: 20}]
+    });
+    const batchTaskMsg = sent.find(m => m.op === 'tasks');
+    assert.equal(batchTaskMsg?.thought, 'Open File menu -> Save project', 'chain without --thought seeds pointer tag at batch start');
+  } finally {
+    fs.rmSync(runtime.guardFile, {force: true});
+  }
+});

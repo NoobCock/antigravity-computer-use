@@ -27,9 +27,9 @@ namespace Axon
 
         internal sealed class SpanHit
         {
-            internal string Text;
-            internal double X, Y, W, H;
-            internal int Score;
+            internal string Text = "";
+            internal double X = 0, Y = 0, W = 0, H = 0;
+            internal int Score = 0;
         }
 
         internal static string Normalize(string raw)

@@ -1556,6 +1556,7 @@ namespace Axon {
                 // cleanup or leave the guardian claiming an idle/paused state.
                 GuardCleanup.Run(StopWorkers,ControlFence.Recover,Overlay.HideAll,CursorSafety.Restore);
                 activityHwnd=0;activityX=Int32.MinValue;activityY=Int32.MinValue;activity="";
+                if(state=="idle"&&(taskItems.Count>0||latestThought.Length>0))SyncPointerNote(null);
                 if(InputLedger.HasHeld()) {
                     state="stopped";ClearGrants();ControlFence.LatchStop();reason="input_cleanup_failed";releasing=true;releaseChecked=DateTime.UtcNow;
                     try {WriteState();}catch {reason="guard_persistence_failed";}
@@ -1652,7 +1653,7 @@ namespace Axon {
         }
         void Receive(Dictionary<string, object> m) {
             string op = Convert.ToString(m["op"]); object id=m.ContainsKey("id")?m["id"]:null;
-            if(op=="visual_status") {Emit(new {id=id,state=state,controls_visible=BarShown,bounds=new int[]{Left,Top,Width,Height},cursor=CursorSafety.Applied,watchdog_pid=CursorSafety.WatchdogPid,glow_opacity=Overlay.GlowOpacity,takeover_mode=takeover.Mode,record_visuals=recordVisuals,idle_guard_seconds=idleGuardSeconds,task_count=taskItems.Count,thought=latestThought,activity_hwnd=activityHwnd,activity_point=activityX==Int32.MinValue?null:new int[]{activityX,activityY},host_name=hostName,line1=Model().Line1,line2=Model().Line2,dock=dock,glow=Overlay.GlowReport()});return;}
+            if(op=="visual_status") {Emit(new {id=id,state=state,controls_visible=BarShown,bounds=new int[]{Left,Top,Width,Height},cursor=CursorSafety.Applied,watchdog_pid=CursorSafety.WatchdogPid,glow_opacity=Overlay.GlowOpacity,takeover_mode=takeover.Mode,record_visuals=recordVisuals,idle_guard_seconds=idleGuardSeconds,task_count=taskItems.Count,thought=latestThought,caption_visible=Overlay.CaptionVisible,caption_bounds=Overlay.CaptionBounds,caption_text=Overlay.CaptionText,activity_hwnd=activityHwnd,activity_point=activityX==Int32.MinValue?null:new int[]{activityX,activityY},host_name=hostName,line1=Model().Line1,line2=Model().Line2,dock=dock,glow=Overlay.GlowReport()});return;}
             if(op=="avoid_input") {
                 bool canAvoid=state=="active"&&m.ContainsKey("token")&&Convert.ToString(m["token"])==token;
                 bool moved=false;
@@ -1711,14 +1712,19 @@ namespace Axon {
                     if(th.Length>220)th=th.Substring(0,220)+"…";
                     latestThought=th;
                 }
+                if(m.ContainsKey("steps")&&m["steps"] is object[])ApplyTaskSteps(m["steps"] as object[]);
                 string lbl=m.ContainsKey("label")&&m["label"]!=null?Convert.ToString(m["label"]).Trim():"";
                 string whyStep=m.ContainsKey("reason")&&m["reason"]!=null?Convert.ToString(m["reason"]).Trim():"";
-                string actNote=lbl.Length>0?(activity+": "+lbl):activity;
-                if(whyStep.Length>0&&!String.Equals(whyStep,lbl,StringComparison.OrdinalIgnoreCase))actNote+=" — "+whyStep;
-                if(actNote.Length>140)actNote=actNote.Substring(0,140)+"…";
-                liveStepNote=actNote;
-                Overlay.SetPointerNote(!String.IsNullOrEmpty(th)?latestThought:null,actNote);
-                if(m.ContainsKey("steps")&&m["steps"] is object[])ApplyTaskSteps(m["steps"] as object[]);
+                bool bareFollowup=(pointed||feedback)&&lbl.Length==0&&whyStep.Length==0&&liveStepNote.Length>0;
+                if(!bareFollowup) {
+                    string actNote=lbl.Length>0?(activity+": "+lbl):activity;
+                    if(whyStep.Length>0&&!String.Equals(whyStep,lbl,StringComparison.OrdinalIgnoreCase))actNote+=" — "+whyStep;
+                    if(actNote.Length>140)actNote=actNote.Substring(0,140)+"…";
+                    liveStepNote=actNote;
+                    SyncPointerNote(actNote);
+                } else {
+                    SyncPointerNote(null);
+                }
                 RefreshHud();SyncAttachments();
                 if(feedback)Overlay.ClickFeedback();
                 return;
@@ -1734,8 +1740,8 @@ namespace Axon {
                         string t=Convert.ToString(m["thought"]).Trim();
                         if(t.Length>220)t=t.Substring(0,220)+"…";
                         latestThought=t;
-                        Overlay.SetPointerNote(latestThought,null);
                     }
+                    if(state!="stopped"&&state!="paused")SyncPointerNote(null);
                     if(taskItems.Count>0&&state!="stopped"&&!captureHidden&&!BarShown)ShowControls(0);
                     SyncAttachments();
                 }
@@ -1828,7 +1834,7 @@ namespace Axon {
                 else SyncAttachments();
                 Emit(new {id=id,allowed=true}); return;
             }
-            if (op == "capture_end") { captureHidden=false;captureReturn=true;SyncVisibility();captureReturn=false;if(state=="active")Overlay.MarkActive();return; }
+            if (op == "capture_end") { captureHidden=false;captureReturn=true;SyncVisibility();captureReturn=false;if(state!="stopped"&&state!="paused")Overlay.RestoreAfterCapture();if(state=="active")Overlay.MarkActive();return; }
             if (op == "pause") {
                 bool ok = PauseControl("request");
                 Emit(new { id=id, allowed=ok, state=state, error=ok?null:(state=="stopped"?"cannot_pause_stopped":"not_active") });
@@ -1890,6 +1896,7 @@ namespace Axon {
                     activePrompt = null;
                 }
                 prompting = false; takeover.Reset(Presence.Capture()); RefreshHud(); SyncAttachments();
+                if (state != "stopped" && state != "paused") SyncPointerNote(null);
                 if (state == "stopped") enableAllowed = false;
                 if (enableAllowed) SetPermanentTakeover(true);
                 Emit(new { id=id, allowed=enableAllowed, permanent_takeover=permanentTakeover, idle_guard_seconds=idleGuardSeconds, host_managed=hostManaged, auto_approve_active=hostManaged || permanentTakeover, state=state, decision=enableAllowed ? "takeover-enabled" : (state == "stopped" ? "stopped" : (enableTimedOut ? "timeout" : "denied")) });
@@ -1942,6 +1949,7 @@ namespace Axon {
                 activePrompt=null;
             }
             prompting=false; takeover.Reset(Presence.Capture()); RefreshHud(); SyncAttachments();
+            if(state!="stopped"&&state!="paused")SyncPointerNote(null);
             if(allowed && choseTakeover && state != "stopped") SetPermanentTakeover(true);
             }
             if (state == "stopped") allowed=false;
@@ -2045,6 +2053,25 @@ namespace Axon {
                 DesktopVisuals.TaskItem it=new DesktopVisuals.TaskItem();it.Title=t;it.Detail=dt;it.Status=st;
                 taskItems.Add(it);
             }
+        }
+        string EffectivePointerThought() {
+            if(!String.IsNullOrEmpty(latestThought))return latestThought;
+            DesktopVisuals.TaskItem pick=null;
+            for(int i=0;i<taskItems.Count;i++) {
+                if(taskItems[i].Status=="in_progress"){pick=taskItems[i];break;}
+                if(pick==null&&taskItems[i].Status=="pending")pick=taskItems[i];
+            }
+            if(pick!=null) {
+                string s=pick.Detail.Length>0?(pick.Title+" — "+pick.Detail):pick.Title;
+                return s.Length>220?s.Substring(0,220)+"…":s;
+            }
+            if(state=="active"&&liveStepNote.Length>0)return liveStepNote;
+            return "";
+        }
+        void SyncPointerNote(string actNote) {
+            if(state=="stopped"||state=="paused"){Overlay.ClearPointerNote();return;}
+            string th=EffectivePointerThought();
+            if(th.Length>0||!String.IsNullOrEmpty(actNote))Overlay.SetPointerNote(th,actNote);
         }
         void ClearTaskUi(bool atOnce) {
             taskItems.Clear();latestThought="";liveStepNote="";
