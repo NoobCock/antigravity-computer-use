@@ -276,7 +276,7 @@
     },
     {
       "path": "server/native/Guardian.cs",
-      "sha256": "5b2218377f311691fb97495de5c640301088875ad5b1c8b6f8e8fc099632edac"
+      "sha256": "e734dc817f0729187bb995e553c3e5c1281274c5118f59f33c5df6149f03ac3b"
     },
     {
       "path": "server/native/CursorSafety.cs",
@@ -968,7 +968,7 @@
     },
     {
       "path": "tests/fork-improvements.test.mjs",
-      "sha256": "b739b95f2825b3092c1b8d05dfe522de39fb0dc50606864ed9a1f0bb8ef064b6"
+      "sha256": "a6e924942edb7d90cd4695b4d101ac59f04354c46476f50e2d1f162503f2cdbc"
     }
   ],
   "external_files": [

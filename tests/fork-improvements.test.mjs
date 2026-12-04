@@ -795,6 +795,9 @@ test('pointer caption HUD avoids SWP_NOREDRAW, survives capture/restore, and kee
   assert.match(overlaySrc, /internal static void RestoreAfterCapture\(\)/);
   assert.match(guardianSrc, /Overlay\.RestoreAfterCapture\(\)/);
   assert.match(guardianSrc, /EffectivePointerThought\(\)/);
+  assert.match(guardianSrc, /if \(state == "stopped" \|\| ended\) \{ ClearTaskUi\(true\);/);
+  assert.match(guardianSrc, /if\(state=="idle"&&!ended&&\(taskItems\.Count>0\|\|latestThought\.Length>0\)\)SyncPointerNote\(null\);/);
+  assert.match(guardianSrc, /void DismissControls\(\) \{[^}]*Overlay\.ClearPointerNote\(\);/);
 
   const {runtime, guardian} = makeMockRuntime({permissionMode: 'takeover', permanentTakeover: true});
   const sent = [];

@@ -601,7 +601,7 @@ namespace Axon {
         void HideNow() {CancelBody();entering=leaving=false;barAlpha=1;Hide();SyncAttachments();}
         bool captureReturn;
         void ShowControls(int milliseconds) {Interlocked.Increment(ref visibilityEpoch);controlsRequested=true;controlsUntil=milliseconds>0?DateTime.UtcNow.AddMilliseconds(milliseconds):DateTime.MaxValue;SyncVisibility();}
-        void DismissControls() {Interlocked.Increment(ref visibilityEpoch);controlsRequested=false;SyncVisibility();}
+        void DismissControls() {Interlocked.Increment(ref visibilityEpoch);controlsRequested=false;if(state!="active")Overlay.ClearPointerNote();SyncVisibility();}
         protected override bool ShowWithoutActivation { get { return true; } }
         protected override CreateParams CreateParams { get { CreateParams p=base.CreateParams;p.ExStyle|=0x08000080|0x00080000;return p; } }
         // The bar is a layered window with per-pixel alpha, so the pill's
@@ -1551,12 +1551,12 @@ namespace Axon {
             RefreshHud();
             if (state != "active") {
                 CancelIdleGuard(state);
-                if (state == "stopped") { ClearTaskUi(true); approvedRealEvents = -1; }
+                if (state == "stopped" || ended) { ClearTaskUi(true); approvedRealEvents = -1; }
                 // Missing or failed ledgers must not interrupt the remaining
                 // cleanup or leave the guardian claiming an idle/paused state.
                 GuardCleanup.Run(StopWorkers,ControlFence.Recover,Overlay.HideAll,CursorSafety.Restore);
                 activityHwnd=0;activityX=Int32.MinValue;activityY=Int32.MinValue;activity="";
-                if(state=="idle"&&(taskItems.Count>0||latestThought.Length>0))SyncPointerNote(null);
+                if(state=="idle"&&!ended&&(taskItems.Count>0||latestThought.Length>0))SyncPointerNote(null);
                 if(InputLedger.HasHeld()) {
                     state="stopped";ClearGrants();ControlFence.LatchStop();reason="input_cleanup_failed";releasing=true;releaseChecked=DateTime.UtcNow;
                     try {WriteState();}catch {reason="guard_persistence_failed";}
@@ -1896,7 +1896,8 @@ namespace Axon {
                     activePrompt = null;
                 }
                 prompting = false; takeover.Reset(Presence.Capture()); RefreshHud(); SyncAttachments();
-                if (state != "stopped" && state != "paused") SyncPointerNote(null);
+                if (enableAllowed && state != "stopped" && state != "paused") SyncPointerNote(null);
+                else if (state != "active") Overlay.ClearPointerNote();
                 if (state == "stopped") enableAllowed = false;
                 if (enableAllowed) SetPermanentTakeover(true);
                 Emit(new { id=id, allowed=enableAllowed, permanent_takeover=permanentTakeover, idle_guard_seconds=idleGuardSeconds, host_managed=hostManaged, auto_approve_active=hostManaged || permanentTakeover, state=state, decision=enableAllowed ? "takeover-enabled" : (state == "stopped" ? "stopped" : (enableTimedOut ? "timeout" : "denied")) });
@@ -1949,7 +1950,8 @@ namespace Axon {
                 activePrompt=null;
             }
             prompting=false; takeover.Reset(Presence.Capture()); RefreshHud(); SyncAttachments();
-            if(state!="stopped"&&state!="paused")SyncPointerNote(null);
+            if(allowed&&state!="stopped"&&state!="paused")SyncPointerNote(null);
+            else if(state!="active")Overlay.ClearPointerNote();
             if(allowed && choseTakeover && state != "stopped") SetPermanentTakeover(true);
             }
             if (state == "stopped") allowed=false;
