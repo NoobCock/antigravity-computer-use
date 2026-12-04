@@ -824,3 +824,60 @@ test('pointer caption HUD avoids SWP_NOREDRAW, survives capture/restore, and kee
     fs.rmSync(runtime.guardFile, {force: true});
   }
 });
+
+test('glow strips stay aligned after shift+rebase and custom-UI clicks auto-foreground, settle, and fallback to OCR in run/click', async () => {
+  const overlaySrc = fs.readFileSync(path.resolve('server/native/Overlay.cs'), 'utf8');
+  const hostSrc = fs.readFileSync(path.resolve('server/native/AxonHost.cs'), 'utf8');
+  assert.match(overlaySrc, /protected override void SetBoundsCore\(/);
+  assert.match(overlaySrc, /internal void Surface\(int\[\] pixels, Rectangle where\)\s*\{\s*_fastX = where\.X;\s*_fastY = where\.Y;\s*_hasFastPos = true;/);
+  assert.match(hostSrc, /ScrollItemPattern\.Pattern/);
+  assert.match(hostSrc, /IntPtr fg = Native\.GetForegroundWindow\(\);/);
+  assert.match(hostSrc, /System\.Threading\.Thread\.Sleep\(35\)/);
+
+  const {runtime, guardian} = makeMockRuntime({permissionMode: 'takeover', permanentTakeover: true});
+  const driver = runtime.driver;
+  driver.info = {...driver.info, ocr_find: true};
+  const ops = [];
+  const origCall = driver.call.bind(driver);
+  driver.call = async (op, args) => {
+    ops.push({op, args});
+    if (op === 'snapshot') {
+      return {result: {snapshot_id: 'snap-custom', nodes: [
+        {i: 1, role: 'Window', name: 'Scene Setup', depth: 0, rect: [180, 190, 640, 600], patterns: []},
+        {i: 2, role: 'TreeItem', name: 'Primitives (13)', depth: 1, rect: [690, 295, 110, 22], patterns: []}
+      ], truncated: false}};
+    }
+    if (op === 'ocr_find') {
+      assert.equal(args.mode, 'take', 'ocr_find runs in take mode so obscured OpenGL windows can foreground');
+      if (args.query === 'Sphere') return {result: {found: true, text: 'Sphere', score: 100, point: [750, 520]}};
+      return {result: {found: false}};
+    }
+    if (op === 'click') return {result: {point: args.point || [745, 306], method: 'physical'}};
+    return origCall(op, args);
+  };
+  const guardOps = [];
+  const origReq = guardian.request.bind(guardian);
+  guardian.request = async m => { guardOps.push(m.op); return origReq(m); };
+
+  try {
+    await runtime.ready();
+    const obs = await call(runtime, 'computer_snapshot', {hwnd: 77, with_image: true, reason: 'Inspect Scene Setup'});
+    // Single click by fuzzy name with count badge ("Primitives (13)" -> "Primitives")
+    const c1 = await call(runtime, 'computer_click', {hwnd: 77, observation_id: obs.metadata.observation_id, name: 'Primitives', role: 'TreeItem', risk: 'routine', reason: 'Expand Primitives'});
+    assert.equal(ops.filter(x => x.op === 'click')[0].args.index, 2, 'single click strips count badge "(13)" via fuzzy UIA match');
+
+    // computer_run step targeting custom OpenGL card ("Sphere") with no UIA node falls back to capture-safe live OCR
+    guardOps.length = 0;
+    const r1 = await call(runtime, 'computer_run', {
+      hwnd: 77,
+      observation_id: c1.metadata.observation_id,
+      reason: 'Click Sphere card in Model Browser',
+      steps: [{kind: 'click', name: 'Sphere', risk: 'routine'}]
+    });
+    assert.equal(r1.batch.completed.length, 1);
+    assert.deepEqual(ops.filter(x => x.op === 'click')[1].args.point, [750, 520], 'computer_run resolves custom non-UIA card via live OCR');
+    assert.ok(guardOps.includes('capture'), 'ocr_find hides record_visuals chrome via guardian capture');
+  } finally {
+    fs.rmSync(runtime.guardFile, {force: true});
+  }
+});

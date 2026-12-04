@@ -120,7 +120,10 @@ namespace Axon
         static Bitmap PrepareSurface(Bitmap src, bool invert, out double scaleUsed)
         {
             int maxDim = Math.Max(src.Width, src.Height);
-            scaleUsed = maxDim <= 1800 ? 1.5 : (maxDim > 3840 ? 3840.0 / maxDim : 1.0);
+            // Dark-theme small fonts (10-12px gray-on-charcoal in DAWs/3D tools) read far cleaner at 2x inverted.
+            scaleUsed = invert
+                ? (maxDim <= 1920 ? 2.0 : (maxDim > 3840 ? 3840.0 / maxDim : 1.0))
+                : (maxDim <= 1800 ? 1.5 : (maxDim > 3840 ? 3840.0 / maxDim : 1.0));
             int w = Math.Max(8, Math.Min(4000, (int)Math.Round(src.Width * scaleUsed)));
             int h = Math.Max(8, Math.Min(4000, (int)Math.Round(src.Height * scaleUsed)));
             scaleUsed = w / (double)src.Width;
@@ -149,6 +152,24 @@ namespace Axon
                 finally { dst.UnlockBits(bd); }
             }
             return dst;
+        }
+
+        static bool IsDarkSurface(Bitmap bmp)
+        {
+            try
+            {
+                int sx = Math.Max(1, bmp.Width / 12), sy = Math.Max(1, bmp.Height / 12);
+                long sum = 0; int n = 0;
+                for (int y = sy / 2; y < bmp.Height; y += sy)
+                    for (int x = sx / 2; x < bmp.Width; x += sx)
+                    {
+                        Color c = bmp.GetPixel(x, y);
+                        sum += (c.R * 3 + c.G * 6 + c.B) / 10;
+                        n++;
+                    }
+                return n > 0 && (sum / n) < 92;
+            }
+            catch { return false; }
         }
 
         static OcrResult RecognizeBitmap(OcrEngine eng, Bitmap bmp)
@@ -187,10 +208,18 @@ namespace Axon
                 OcrResult res;
                 using (Bitmap surf = PrepareSurface(full, false, out ocrScale))
                     res = RecognizeBitmap(eng, surf);
-                if ((res == null || res.Lines.Count == 0) && full.Width * full.Height <= 4096 * 2400)
+                bool dark = IsDarkSurface(full);
+                if ((res == null || res.Lines.Count == 0 || (dark && res.Lines.Count < 14)) && full.Width * full.Height <= 4096 * 2400)
                 {
-                    using (Bitmap inv = PrepareSurface(full, true, out ocrScale))
-                        res = RecognizeBitmap(eng, inv);
+                    double invScale;
+                    OcrResult invRes;
+                    using (Bitmap inv = PrepareSurface(full, true, out invScale))
+                        invRes = RecognizeBitmap(eng, inv);
+                    if (invRes != null && (res == null || invRes.Lines.Count > res.Lines.Count))
+                    {
+                        res = invRes;
+                        ocrScale = invScale;
+                    }
                 }
                 if (res == null) return items;
                 foreach (OcrLine line in res.Lines)

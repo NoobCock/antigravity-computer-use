@@ -211,7 +211,7 @@ export function observedIndex(elements,selector){
 }
 const MENU_ROLES=new Set(['MenuItem','ListItem','Button','RadioButton','CheckBox','ComboBox','TreeItem','Custom','TabItem','Hyperlink']);
 function normUiName(raw){
- return String(raw??'').replace(/\t.*$/,'').replace(/\s{2,}(?:(?:Shift|Ctrl|Alt|Cmd|Win)\s*\+\s*)+[A-Za-z0-9]+$/i,'').replace(/^&(?=\S)/,'').replace(/(?:\.\.\.|…|▸|►)+$/,'').replace(/([\u3400-\u9fff])\s+([\u3400-\u9fff])/g,'$1$2').replace(/\s+/g,' ').trim().toLowerCase();
+ return String(raw??'').replace(/\t.*$/,'').replace(/\s{2,}(?:(?:Shift|Ctrl|Alt|Cmd|Win)\s*\+\s*)+[A-Za-z0-9]+$/i,'').replace(/^&(?=\S)/,'').replace(/\s*[(\uFF08]\d+[)\uFF09]\s*$/,'').replace(/(?:\.\.\.|…|▸|►)+$/,'').replace(/([\u3400-\u9fff])\s+([\u3400-\u9fff])/g,'$1$2').replace(/\s+/g,' ').trim().toLowerCase();
 }
 export function fuzzyObservedIndex(elements,selector){
  const q=normUiName(selector?.name);if(!q)return null;
@@ -854,12 +854,16 @@ export class Runtime {
       nearPt=this.lastActionPoint;
     }
     await this.driver.start?.();
+    let hidForOcr=false;
     try{
-      const hit=(await this.driver.call('ocr_find',{...this.stamp(),hwnd:Number(w.hwnd),__pid:w.pid,__started:w.started,query,...(nearPt?{near:nearPt}:{})})).result;
+      if(this.guardian?.request){try{await this.guardian.request({op:'capture'},{timeoutMs:1500});hidForOcr=true;}catch{}}
+      const hit=(await this.driver.call('ocr_find',{...this.stamp(),mode:'take',hwnd:Number(w.hwnd),__pid:w.pid,__started:w.started,query,...(nearPt?{near:nearPt}:{})})).result;
       if(hit?.found===true&&Array.isArray(hit.point)&&hit.point.length===2)return hit.point.map(Number);
       if(hit?.ambiguous===true)fail('ambiguous_observed_target',`Multiple screen text matches for "${query}". Pass --near X,Y near the open menu/dropdown or take a snapshot --image.`);
     }catch(err){
       if(err?.code==='ambiguous_observed_target'||err?.code==='window_capture_unavailable'||err?.code==='window_minimized')throw err;
+    }finally{
+      if(hidForOcr)try{this.guardian.send({op:'capture_end'});}catch{}
     }
     // Fallback to cached frame screenText (macOS Vision OCR or mocked frames)
     const q=normUiName(query);
@@ -948,10 +952,11 @@ export class Runtime {
         }else if(['name','role','automation_id'].some(k=>Object.hasOwn(args,k))){
           try{payload.index=observedIndex(f.elements,args);}
           catch(selErr){
-            if(selErr?.code==='target_not_observed'&&this.chainingDepth>0&&typeof args.name==='string'&&!Object.hasOwn(args,'automation_id')){
+            const hasLiveOcr=this.driver?.info?.ocr_find===true||(Array.isArray(f?.screenText)&&f.screenText.length>0);
+            if(selErr?.code==='target_not_observed'&&typeof args.name==='string'&&!Object.hasOwn(args,'automation_id')&&(this.chainingDepth>0||this.batchDepth>0||hasLiveOcr)){
               const fIdx=fuzzyObservedIndex(f.elements,args);
               if(fIdx!==null)payload.index=fIdx;
-              else if(['click','scroll'].includes(op))payload.point=await Runtime.prototype.resolveOcrTarget.call(this,w,f,args.name,args.near);
+              else if(['click','scroll'].includes(op)&&(this.chainingDepth>0||hasLiveOcr))payload.point=await Runtime.prototype.resolveOcrTarget.call(this,w,f,args.name,args.near);
               else throw selErr;
             }else throw selErr;
           }

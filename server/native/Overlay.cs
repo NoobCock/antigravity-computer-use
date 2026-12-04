@@ -863,6 +863,14 @@ namespace Axon
 
             protected int _fastX, _fastY;
             protected bool _hasFastPos;
+            protected override void SetBoundsCore(int x, int y, int width, int height, BoundsSpecified specified)
+            {
+                // Keep Push() dst locked to SetBounds/Location so stale FastMove coords never teleport GlowStrips after a rebase.
+                if ((specified & BoundsSpecified.X) != 0) _fastX = x;
+                if ((specified & BoundsSpecified.Y) != 0) _fastY = y;
+                if ((specified & (BoundsSpecified.X | BoundsSpecified.Y)) == (BoundsSpecified.X | BoundsSpecified.Y)) _hasFastPos = true;
+                base.SetBoundsCore(x, y, width, height, specified);
+            }
             protected void FastMove(int x, int y)
             {
                 if (_hasFastPos && _fastX == x && _fastY == y) return;
@@ -921,8 +929,9 @@ namespace Axon
         {
             internal GlowStrip() : base(true) { TopMost = false; Bounds = new Rectangle(-10000, -10000, 10, 10); }
             protected override void Render(Graphics g) { }
-            internal void Surface(int[] pixels, Rectangle where) { SetBounds(where.X, where.Y, where.Width, where.Height); SetSurface(pixels, where.Width, where.Height); }
+            internal void Surface(int[] pixels, Rectangle where) { _fastX = where.X; _fastY = where.Y; _hasFastPos = true; SetBounds(where.X, where.Y, where.Width, where.Height); SetSurface(pixels, where.Width, where.Height); }
             internal void Shift(int x, int y) { SlideTo(x, y); }
+            internal void ResetFastPos() { _hasFastPos = false; }
             internal float Level { get { return Alpha; } set { Alpha = value; } }
         }
 
@@ -1323,7 +1332,7 @@ namespace Axon
 
             void HideNow()
             {
-                for (int i = 0; i < 8; i++) if (strips[i].Visible) strips[i].Hide();
+                for (int i = 0; i < 8; i++) { if (strips[i].Visible) strips[i].Hide(); strips[i].ResetFastPos(); }
                 shown = false; passing = false; waiting = false; master = 0; shift = Point.Empty; moved = false;
                 lock (gate) { generation++; live = false; enterAt = -1; masterAt = -1; pointAt = -1; }
             }

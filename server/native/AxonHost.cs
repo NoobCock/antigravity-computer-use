@@ -140,10 +140,15 @@ namespace Axon
             string cn = cls.ToString();
             if (cn == "#32768" || cn == "ComboLBox" || cn == "Auto-Suggest Dropdown" ||
                 cn == "Xaml_WindowedPopupClass" || cn == "PopupHost" || cn == "DropDown" ||
-                cn == "Chrome_WidgetWin_2" || cn == "tooltips_class32") return true;
+                cn == "Chrome_WidgetWin_2" || cn == "tooltips_class32" ||
+                cn.IndexOf("Popup", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                cn.IndexOf("ToolTip", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                cn.IndexOf("DropDown", StringComparison.OrdinalIgnoreCase) >= 0) return true;
             uint style = unchecked((uint)GetWindowLongW(candRoot, -16));
             uint exStyle = unchecked((uint)GetWindowLongW(candRoot, -20));
-            // Transient popups/menus of the same process (WPF/Electron/Qt/GTK menus & flyouts).
+            // Transient popups/menus/tooltips of the same process (WPF/Electron/Qt/ImGui/AE/GTK).
+            if ((exStyle & 0x08000000u) != 0) return true; // WS_EX_NOACTIVATE
+            if ((exStyle & 0x00000080u) != 0 && (style & 0x00C00000u) == 0) return true; // captionless WS_EX_TOOLWINDOW
             if ((style & 0x80000000u) != 0 && ((exStyle & 0x08000088u) != 0 || (style & 0x00C00000u) == 0)) return true;
             return false;
         }
@@ -2823,19 +2828,56 @@ namespace Axon
 
         static int[] ClickPointOf(AutomationElement el)
         {
-            // The provider nominates its own clickable point, which beats a
-            // centre-of-rect guess for irregular or partly covered controls.
+            int[] r = RectOf(el);
+            bool offscreen = false;
+            try { offscreen = el.Current.IsOffscreen; } catch { }
+            if (r == null || offscreen)
+            {
+                // Scroll virtualized/clipped list or browser items into view before giving up.
+                try
+                {
+                    object pat;
+                    if (el.TryGetCurrentPattern(ScrollItemPattern.Pattern, out pat) && pat is ScrollItemPattern)
+                    {
+                        ((ScrollItemPattern)pat).ScrollIntoView();
+                        System.Threading.Thread.Sleep(80);
+                        r = RectOf(el);
+                    }
+                }
+                catch { }
+            }
+            // Clamp rect to the visible top-level window frame when partially clipped by a scroll viewport.
+            int[] vis = r;
+            if (r != null)
+            {
+                IntPtr top = TopWindowOf(el);
+                Native.RECT wr;
+                if (top != IntPtr.Zero && Native.GetWindowRect(top, out wr))
+                {
+                    Native.RECT vf = Native.VisibleFrame(top, wr);
+                    int l = Math.Max(r[0], vf.Left), t = Math.Max(r[1], vf.Top);
+                    int ri = Math.Min(r[0] + r[2], vf.Right), b = Math.Min(r[1] + r[3], vf.Bottom);
+                    if (ri - l >= 4 && b - t >= 4) vis = new int[] { l, t, ri - l, b - t };
+                }
+            }
+            // The provider nominates its own clickable point; reject bogus (0,0) or out-of-rect points from quirky custom providers.
             try
             {
                 System.Windows.Point p = el.GetClickablePoint();
-                return new int[] { (int)p.X, (int)p.Y };
+                int px = (int)Math.Round(p.X), py = (int)Math.Round(p.Y);
+                if (vis == null || (px >= vis[0] && px < vis[0] + vis[2] && py >= vis[1] && py < vis[1] + vis[3]))
+                {
+                    Screen[] screens = Screen.AllScreens; Rectangle[] bounds = new Rectangle[screens.Length];
+                    for (int i = 0; i < screens.Length; i++) bounds[i] = screens[i].Bounds;
+                    if (WindowGeometry.Reachable(new Point(px, py), bounds))
+                        return new int[] { px, py };
+                }
             }
             catch { }
-            int[] r = RectOf(el);
-            if (r == null)
+            if (vis == null)
                 throw new AxonError("no_click_point", "Element has no clickable point and no on-screen rectangle.",
                     "It may be scrolled out of view. Scroll it into view first.");
-            return new int[] { r[0] + r[2] / 2, r[1] + r[3] / 2 };
+            return new int[] { vis[0] + vis[2] / 2, vis[1] + vis[3] / 2 };
         }
 
         // ---- coexistence -------------------------------------------------------
@@ -3293,6 +3335,20 @@ namespace Axon
                             "That control is behind another window, so a real click would hit the wrong one.",
                             "Target it by index or selector instead - the pattern path clicks it where it sits, without raising it over what the user is doing.");
                 }
+                else
+                {
+                    // Even when unobscured, OpenGL/Qt/ImGui/AE dialogs often eat the first WM_MOUSEACTIVATE click if unfocused.
+                    string m = ModeOf(a);
+                    if (m == "take" || m == "exclusive")
+                    {
+                        IntPtr fg = Native.GetForegroundWindow();
+                        if (fg != expectWindow && !Native.SameAppPopupWindow(expectWindow, fg))
+                        {
+                            Native.ForceForeground(expectWindow);
+                            System.Threading.Thread.Sleep(70);
+                        }
+                    }
+                }
             }
             bool held = Exclusive(a) && Native.BeginExclusive();
             // The banner accepts clicks, so it would swallow one aimed at a
@@ -3310,13 +3366,16 @@ namespace Axon
                 }
                 restoreClip = Native.LockCursorAt(point[0], point[1], out prevClip);
                 clipped = true;
+                // Let 30-60 FPS render loops (OpenGL/ImGui/Qt/3D gizmos) register hover state at the pinned pixel before press.
+                System.Threading.Thread.Sleep(24);
                 for (int n = 0; n < clicks; n++)
                 {
                     Native.MouseButtonAt(point[0], point[1], button, true);
-                    System.Threading.Thread.Sleep(12);
+                    System.Threading.Thread.Sleep(35); // span >=1 full frame even at 30fps, shit shouldn't get eaten by render poll
                     Native.MouseButtonAt(point[0], point[1], button, false);
-                    if (n < clicks - 1) System.Threading.Thread.Sleep(60);
+                    if (n < clicks - 1) System.Threading.Thread.Sleep(55);
                 }
+                System.Threading.Thread.Sleep(16);
                 _lastPointer.Restart();
             }
             finally
@@ -4656,6 +4715,16 @@ namespace Axon
             {
                 Native.RECT unionR = new Native.RECT { Left = left, Top = top, Right = right, Bottom = bottom };
                 bool unobscured = Native.IsUnobscured(h, unionR);
+                if (!unobscured && popups.Count == 0)
+                {
+                    string m = ModeOf(a);
+                    if (m == "take" || m == "exclusive")
+                    {
+                        Native.ForceForeground(h);
+                        System.Threading.Thread.Sleep(100);
+                        unobscured = Native.IsUnobscured(h, unionR);
+                    }
+                }
                 if (unobscured)
                 {
                     using (Graphics g = Graphics.FromImage(full))
