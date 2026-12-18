@@ -96,13 +96,21 @@ namespace Axon
         [DllImport("user32.dll")] internal static extern bool IsHungAppWindow(IntPtr h);
         // A window whose thread is not pumping messages. Every UI Automation
         // call into it would block until it recovers, so callers skip it.
+        // Windows' own hung flag is only a hint: a rendering or polling app
+        // can be flagged after a few idle seconds (#202). A flagged window
+        // counts as hung only when it also leaves a plain WM_NULL unanswered
+        // for HungConfirmMs.
+        internal const uint HungConfirmMs = 500;
         internal static bool WindowHung(IntPtr h)
         {
             if (h == IntPtr.Zero || !IsWindow(h)) return false;
-            if (IsHungAppWindow(h)) return true;
             IntPtr res;
-            // WM_NULL with SMTO_ABORTIFHUNG: answers at once from a live window.
-            if (SendMessageTimeout(h, 0, IntPtr.Zero, IntPtr.Zero, 0x0002, 250, out res) != IntPtr.Zero) return false;
+            if (!IsHungAppWindow(h))
+            {
+                if (SendMessageTimeout(h, 0, IntPtr.Zero, IntPtr.Zero, 0x0002, 250, out res) != IntPtr.Zero) return false;
+                return IsWindow(h);
+            }
+            if (SendMessageTimeout(h, 0, IntPtr.Zero, IntPtr.Zero, 0x0000, HungConfirmMs, out res) != IntPtr.Zero) return false;
             return IsWindow(h);
         }
         internal delegate bool EnumChildProc(IntPtr h, IntPtr lparam);
@@ -157,6 +165,8 @@ namespace Axon
         {
             if (!IsWindow(h) || r.Right <= r.Left || r.Bottom <= r.Top) return false;
             IntPtr root = GetAncestor(h, 2); if (root == IntPtr.Zero) return false;
+            // Hidden, minimised or cloaked (other virtual desktop) windows must render via PrintWindow, not CopyFromScreen.
+            if (!IsWindowVisible(root) || IsIconic(root) || IsCloaked(root)) return false;
             HashSet<IntPtr> seen = new HashSet<IntPtr>(); seen.Add(root);
             for (IntPtr above=GetWindowRel(root,3);above!=IntPtr.Zero;above=GetWindowRel(above,3))
             {
@@ -570,6 +580,8 @@ namespace Axon
             if (Array.IndexOf(argv, "--guardian") >= 0) SetDpiAwareness();
             if (Array.IndexOf(argv, "--guardian") >= 0) { int code=0; var ui=new System.Threading.Thread(delegate(){ code=Guardian.Run(); }); ui.SetApartmentState(System.Threading.ApartmentState.STA); ui.Start(); ui.Join(); return code; }
             if (Array.IndexOf(argv, "--release-inputs") >= 0) { try { ControlFence.Recover(); return InputLedger.HasHeld()?2:0; } catch { return 2; } }
+            // Puts the standard system cursors back after a crashed guardian and watchdog.
+            if (argv.Length==1 && argv[0]=="--restore-cursors") { return CursorSafety.RestoreSystemCursors()?0:2; }
             if(argv.Length==1 && argv[0]=="--desktop-context") {Console.Out.WriteLine(new JavaScriptSerializer().Serialize(DesktopContext.Inspect()));return 0;}
             ControlFence.WatchParent();
             // Build-time warm-up: touch the expensive machinery once so the
@@ -756,6 +768,7 @@ namespace Axon
                 case "focus": return OpFocus(a);
                 case "fit_window": return OpFitWindow(a);
                 case "resize_window": return OpResizeWindow(a);
+                case "window_state": return OpWindowState(a);
                 case "close_window": return OpCloseWindow(a);
                 case "wait_for": return OpWaitFor(a);
                 case "screenshot": return OpScreenshot(a);
@@ -1376,15 +1389,29 @@ namespace Axon
                 // find it asks each of them a question, and one hung app then
                 // blocks every operation on every other app.
                 if (want == 0 || !Native.IsWindow(new IntPtr(want))) return null;
-                if (Native.WindowHung(new IntPtr(want)) || UiaStuck(want))
+                if (Native.WindowHung(new IntPtr(want)))
                     throw new AxonError("window_not_responding", "The window is not responding, so it was not read or driven.",
                         "Wait for the app to recover, then observe again. No input was sent.");
+                if (UiaStuck(want))
+                    throw new AxonError("accessibility_busy", "The app is answering, but its accessibility is still busy with an earlier read, so its controls cannot be named.",
+                        "Observe again for an image-only frame and act by pixels, or close the app's floating tool window. No input was sent.");
                 AutomationElement direct = null;
-                bool answered = Quick(delegate { direct = AutomationElement.FromHandle(new IntPtr(want)); }, 3000);
-                if (!answered)
+                IntPtr wh = new IntPtr(want);
+                System.Threading.ManualResetEventSlim done = new System.Threading.ManualResetEventSlim(false);
+                System.Threading.ThreadPool.QueueUserWorkItem(delegate
                 {
-                    throw new AxonError("window_not_responding", "The window did not answer an accessibility request in time.",
-                        "Wait for the app to recover, then observe again. No input was sent.");
+                    try { direct = AutomationElement.FromHandle(wh); }
+                    catch { }
+                    finally { try { done.Set(); } catch { } }
+                });
+                if (!done.Wait(3000))
+                {
+                    lock (_uiaStuck) { _uiaStuck[want] = done; }
+                    if (Native.WindowHung(wh))
+                        throw new AxonError("window_not_responding", "The window did not answer an accessibility request in time.",
+                            "Wait for the app to recover, then observe again. No input was sent.");
+                    throw new AxonError("accessibility_busy", "The app is answering, but it did not answer an accessibility request in time, so its controls cannot be named.",
+                        "Observe again for an image-only frame and act by pixels, or close the app's floating tool window. No input was sent.");
                 }
                 return direct;
             }
@@ -1408,6 +1435,26 @@ namespace Axon
                 return partial;
             }
             return null;
+        }
+
+        // Window handle alone for pixel/capture/OCR ops when UIA is stuck (#212).
+        static IntPtr RequireWindowHandle(Dictionary<string, object> a)
+        {
+            long want = Long(Get(a, "hwnd"), 0);
+            if (want != 0)
+            {
+                IntPtr h = new IntPtr(want);
+                if (!Native.IsWindow(h))
+                    throw new AxonError("window_not_found", "No window matched hwnd/title.",
+                        "Call list_apps and pass an hwnd from its result.");
+                if (Native.WindowHung(h))
+                    throw new AxonError("window_not_responding", "The window is not responding, so it was not read or driven.",
+                        "Wait for the app to recover, then observe again. No input was sent.");
+                return h;
+            }
+            AutomationElement win = RequireWindow(a);
+            try { return new IntPtr(win.Current.NativeWindowHandle); }
+            catch { throw new AxonError("window_gone", "The window disappeared while resolving it.", null); }
         }
 
         static AutomationElement RequireWindow(Dictionary<string, object> a)
@@ -2016,9 +2063,63 @@ namespace Axon
             return found;
         }
 
+        static string RegisterSnapshot(Snapshot snap, bool register)
+        {
+            string sid = null;
+            if (register)
+            {
+                _snapSeq++;
+                sid = "s" + _snapSeq.ToString(CultureInfo.InvariantCulture);
+                _snapshots[sid] = snap;
+            }
+            while (_snapshots.Count > MaxSnapshots)
+            {
+                string oldestKey = null;
+                DateTime oldest = DateTime.MaxValue;
+                foreach (KeyValuePair<string, Snapshot> kv in _snapshots)
+                {
+                    if (kv.Value.Taken < oldest) { oldest = kv.Value.Taken; oldestKey = kv.Key; }
+                }
+                if (oldestKey == null) break;
+                _snapshots.Remove(oldestKey);
+            }
+            return sid;
+        }
+
+        static object BusySnapshot(Dictionary<string, object> a, IntPtr h)
+        {
+            Snapshot snap = new Snapshot();
+            snap.Elements = new Dictionary<int, AutomationElement>();
+            snap.Taken = DateTime.UtcNow;
+            snap.Hwnd = h;
+            System.Text.StringBuilder tb = new System.Text.StringBuilder(512);
+            Native.GetWindowTextW(h, tb, tb.Capacity);
+            snap.Title = tb.ToString();
+            Dictionary<string, object> res = new Dictionary<string, object>();
+            res["snapshot_id"] = RegisterSnapshot(snap, Bool(Get(a, "register"), true));
+            res["hwnd"] = (long)h;
+            res["title"] = snap.Title;
+            Native.RECT wr;
+            res["rect"] = Native.GetWindowRect(h, out wr) ? new int[] { wr.Left, wr.Top, wr.Right - wr.Left, wr.Bottom - wr.Top } : null;
+            res["node_count"] = 0;
+            res["truncated"] = true;
+            res["fetch_timeout"] = true;
+            res["accessibility_busy"] = true;
+            res["walk_ms"] = 0L;
+            res["batched"] = false;
+            res["nodes"] = new List<object>();
+            return res;
+        }
+
         static object OpSnapshot(Dictionary<string, object> a)
         {
-            AutomationElement win = RequireWindow(a);
+            AutomationElement win;
+            try { win = RequireWindow(a); }
+            catch (AxonError e)
+            {
+                if (e.Code != "accessibility_busy") throw;
+                return BusySnapshot(a, new IntPtr(Long(Get(a, "hwnd"), 0)));
+            }
             bool web = IsChromiumWindow(win);
 
             // A web page's accessibility tree is much deeper and wider than a
@@ -2362,26 +2463,7 @@ namespace Axon
                 Native.GetWindowTextW(snap.Hwnd, tb, tb.Capacity);
                 snap.Title = tb.ToString();
             }
-            string sid = null;
-            if (register)
-            {
-                _snapSeq++;
-                sid = "s" + _snapSeq.ToString(CultureInfo.InvariantCulture);
-                _snapshots[sid] = snap;
-            }
-
-            // Bound memory: drop oldest once past the cap.
-            while (_snapshots.Count > MaxSnapshots)
-            {
-                string oldestKey = null;
-                DateTime oldest = DateTime.MaxValue;
-                foreach (KeyValuePair<string, Snapshot> kv in _snapshots)
-                {
-                    if (kv.Value.Taken < oldest) { oldest = kv.Value.Taken; oldestKey = kv.Key; }
-                }
-                if (oldestKey == null) break;
-                _snapshots.Remove(oldestKey);
-            }
+            string sid = RegisterSnapshot(snap, register);
 
             Dictionary<string, object> res = new Dictionary<string, object>();
             res["snapshot_id"] = sid;
@@ -2566,8 +2648,14 @@ namespace Axon
         }
 
         // Accept insertion or replacement of a selection. Everything on both
-        // sides of the submitted text must match the original value.
+        // sides of the submitted text must match the original value, or match
+        // followed by an app completion suffix.
         internal static bool ConfirmsTextEdit(string before, string after, string text)
+        {
+            return ExactTextEdit(before, after, text) || LandedWithCompletion(before, after, text);
+        }
+
+        static bool ExactTextEdit(string before, string after, string text)
         {
             if (before == null || after == null || after == before || text.Length == 0 || text.Length > after.Length) return false;
             int retained = after.Length - text.Length;
@@ -2579,15 +2667,24 @@ namespace Axon
             return start <= prefix && after.IndexOf(text, start, prefix - start + text.Length, StringComparison.Ordinal) >= 0;
         }
 
-        static void VerifyTextEdit(AutomationElement el, string before, string text)
+        internal static bool LandedWithCompletion(string before, string after, string text)
         {
+            if (before == null || after == null || text.Length == 0 || after.Length <= text.Length) return false;
+            int common = 0;
+            while (common < before.Length && common < after.Length && before[common] == after[common]) common++;
+            return string.CompareOrdinal(after, common, text, 0, text.Length) == 0 && after.Length - common > text.Length;
+        }
+
+        static bool VerifyTextEdit(AutomationElement el, string before, string text)
+        {
+            if (before == null) return false;
             string expected = text.Replace("\r\n", "\n").Replace('\r', '\n');
             var timer = System.Diagnostics.Stopwatch.StartNew();
             while (before != null)
             {
                 string after = ReadElementText(el);
-                if (ConfirmsTextEdit(before, after, expected)) return;
-                if (after == null || timer.ElapsedMilliseconds >= 750) break;
+                if (ConfirmsTextEdit(before, after, expected)) return true;
+                if (after == null || timer.ElapsedMilliseconds >= 1500) break;
                 System.Threading.Thread.Sleep(50);
             }
             throw new AxonError("input_outcome_unknown", "The target field did not confirm the submitted text.",
@@ -2634,8 +2731,7 @@ namespace Axon
                 if (c == '\t') { Native.PostMessageW(dest, WM_CHAR, new IntPtr(0x09), new IntPtr(1)); continue; }
                 Native.PostMessageW(dest, WM_CHAR, new IntPtr(c), new IntPtr(1));
             }
-            VerifyTextEdit(el, before, text);
-            return "posted";
+            return VerifyTextEdit(el, before, text) ? "posted" : "posted_unverified";
         }
 
         static object PostedClick(Dictionary<string, object> a, AutomationElement el, string button, int clicks)
@@ -3042,8 +3138,7 @@ namespace Axon
             if (holdMs < 0) holdMs = 0;
             if (holdMs > 2000) holdMs = 2000;
 
-            AutomationElement win = RequireWindow(a);
-            IntPtr expectWindow = new IntPtr(win.Current.NativeWindowHandle);
+            IntPtr expectWindow = RequireWindowHandle(a);
             NoteWait(res, GuardDisturb(a));
             RequireForeground(expectWindow, a, res);
             IntPtr owner = Native.RootWindowAt(from[0], from[1]);
@@ -3124,7 +3219,7 @@ namespace Axon
         static object OpMove(Dictionary<string, object> a) {
             int[] point=Pair(Get(a,"point"));
             if(point==null)throw new AxonError("bad_point","Move requires a screenshot point.",null);
-            AutomationElement win=RequireWindow(a);IntPtr target=new IntPtr(win.Current.NativeWindowHandle);
+            IntPtr target=RequireWindowHandle(a);
             Dictionary<string,object> result=new Dictionary<string,object>();
             NoteWait(result,GuardDisturb(a));RequireForeground(target,a,result);
             IntPtr under=Native.RootWindowAt(point[0],point[1]);
@@ -4086,7 +4181,7 @@ namespace Axon
             bool held = Exclusive(a) && Native.BeginExclusive();
             try { Native.TypeUnicode(text); }
             finally { if (held) Native.EndExclusive(); }
-            VerifyTextEdit(editor, before, text);
+            if (!VerifyTextEdit(editor, before, text)) res["text_verified"] = false;
             if (held) res["input_held"] = true;
             res["typed"] = text.Length;
             return res;
@@ -4378,6 +4473,7 @@ namespace Axon
 
         [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out Native.RECT r);
         [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr h);
+        [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr h, int cmd);
         [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr h);
         [DllImport("user32.dll")] static extern IntPtr GetMenu(IntPtr h);
         [DllImport("user32.dll")] static extern bool AdjustWindowRectExForDpi(ref Native.RECT r, uint style, bool menu, uint exStyle, uint dpi);
@@ -4441,6 +4537,31 @@ namespace Axon
             // False when the app enforces a minimum or maximum size.
             res["matched"] = cw == wantW && ch == wantH;
             return res;
+        }
+
+        static object OpWindowState(Dictionary<string, object> a)
+        {
+            IntPtr h = HwndArg(a);
+            if (h == IntPtr.Zero || Native.GetAncestor(h, 2) != h) throw new AxonError("invalid_window", "Choose a top-level application window from apps.", null);
+            string want = Str(Get(a, "state"));
+            if (want != "minimize" && want != "maximize" && want != "restore") throw new AxonError("bad_arguments", "state must be minimize, maximize or restore.", null);
+            if (Native.WindowHung(h)) throw new AxonError("window_not_responding", "The application is not responding, so its window state was not changed.", "Wait for the app, then observe again. Nothing was changed.");
+            uint style = unchecked((uint)Native.GetWindowLongW(h, -16));
+            if (want == "maximize" && (style & 0x00010000) == 0 && (style & 0x00040000) == 0)
+                throw new AxonError("window_not_maximizable", "This window has a fixed size, so it was not maximised.", "Use fit_window or leave its size as it is. Nothing was changed.");
+            Func<string> current = () => Native.IsIconic(h) ? "minimized" : IsZoomed(h) ? "maximized" : "normal";
+            string before = current(), target = want == "minimize" ? "minimized" : want == "maximize" ? "maximized" : "normal";
+            ControlFence.Check();
+            if (before != target)
+            {
+                if (!ShowWindowAsync(h, want == "minimize" ? 6 : want == "maximize" ? 3 : 9)) { if (!Native.IsWindow(h)) throw new AxonError("window_gone", "The selected window closed.", null); }
+                var deadline = DateTime.UtcNow.AddMilliseconds(1500);
+                while (current() != target && DateTime.UtcNow < deadline) { System.Threading.Thread.Sleep(30); if (!Native.IsWindow(h)) throw new AxonError("window_gone", "The window closed while changing state.", null); }
+                System.Threading.Thread.Sleep(120);
+            }
+            ControlFence.Check();
+            string after = current();
+            return new Dictionary<string, object> { { "state_before", before }, { "state", after }, { "requested", target }, { "matched", after == target } };
         }
 
         static object OpCloseWindow(Dictionary<string, object> a)
@@ -4528,8 +4649,7 @@ namespace Axon
 
             if (wantedWindow)
             {
-                AutomationElement win = RequireWindow(a);
-                IntPtr h = new IntPtr(win.Current.NativeWindowHandle);
+                IntPtr h = RequireWindowHandle(a);
                 if (Native.IsIconic(h))
                     throw new AxonError("window_minimized", "That window is minimized; there is nothing to capture.",
                         "Call focus on it first.");
@@ -4678,8 +4798,7 @@ namespace Axon
             if (!ScreenOcr.Available)
                 return new Dictionary<string, object> { { "found", false }, { "unavailable", true } };
 
-            AutomationElement win = RequireWindow(a);
-            IntPtr h = new IntPtr(win.Current.NativeWindowHandle);
+            IntPtr h = RequireWindowHandle(a);
             if (Native.IsIconic(h))
                 throw new AxonError("window_minimized", "Target window is minimized.", "Focus it first.");
             Native.RECT rr;
@@ -5572,7 +5691,7 @@ namespace Axon
                 catch { }
             }
 
-            if (expectedText != null) VerifyTextEdit(editor, before, expectedText);
+            if (expectedText != null && !VerifyTextEdit(editor, before, expectedText)) res["text_verified"] = false;
             res["clipboard_restored"] = restored;
             if (lost > 0) res["clipboard_formats_lost"] = lost;
             if (userChanged) res["clipboard_changed_by_user"] = true;
@@ -5621,7 +5740,7 @@ namespace Axon
             switch (op)
             {
                 case "move": case "click": case "type": case "set_value": case "key": case "scroll":
-                case "focus": case "fit_window": case "resize_window": case "close_window": case "drag": case "paste":
+                case "focus": case "fit_window": case "resize_window": case "window_state": case "close_window": case "drag": case "paste":
                     return true;
             }
             return false;

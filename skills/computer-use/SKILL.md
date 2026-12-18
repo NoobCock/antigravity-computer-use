@@ -59,16 +59,17 @@ If `paused:true` or `state: paused` (including idle-guard Pause), wait for the h
 | `key` | `--hwnd H --observation-id F --keys CHORD --risk routine --reason TEXT [--index N] [--image]` |
 | `set_value` | `--hwnd H --observation-id F --name TEXT --role Edit --text VALUE --risk routine --reason TEXT`; or `--index N` |
 | `file_dialog` | `--hwnd OWNER --observation-id F --path FILE --action open` (or `save`) `--entry-method clipboard --reason TEXT` |
-| `run` | `--hwnd H --observation-id F --reason TEXT [--item ...] [--thought TEXT] --step COMMAND ...` (1–8 steps; `--images all`) |
-| `chain` | `--hwnd H --observation-id F --reason TEXT [--item ...] [--thought TEXT] --step COMMAND ...` (1–24 fast steps) |
+| `run` | `--hwnd H --observation-id F --reason TEXT [--item ...] [--thought TEXT] --step COMMAND ...` (1–8 steps; `--optional`, `--images all`) |
+| `chain` | `--hwnd H --observation-id F --reason TEXT [--item ...] [--thought TEXT] --step COMMAND ...` (1–24 steps; `--optional`) |
 | `sleep` | `--hwnd H [--observation-id F] --ms 10..5000 --reason TEXT` (or `--step sleep --ms 80`) |
 | `tasks` | `--item 'status:Target — purpose' [--item ...] [--thought TEXT] [--clear]` |
 | `takeover` | `[status\|enable\|disable] [--idle-guard-seconds 5..30] [--reason TEXT]` |
 | `wait` | `--hwnd H --until TEXT --timeout-ms 30000 --reason TEXT [--abort-on 'Failed,Cancelled'] [--image]`; or `--until-gone OBSERVED_TEXT` |
 | `burst` | `--hwnd H --frames 6 --interval-ms 150 --reason TEXT` |
 | `wait_change` | `--hwnd H --observation-id F --timeout-ms 30000 --reason TEXT` |
+| `window_state` | `--hwnd H --state minimize\|maximize\|restore --reason TEXT` |
 | `close_window` | `--hwnd H --reason TEXT` |
-| `pause`, `resume`, `end`, `status` | No arguments |
+| `pause`/`resume`/`end`/`status` | No arguments |
 
 - **Tree first.** Read `tree` first; `BLIND TREE`/DAW/canvas apps auto-run 1:1 native OCR (`snapshot --ocr` forces it). Pixel targets require a fresh viewed image; add `--image` when needed.
 - Every action consumes its `observation_id` and returns a **fresh frame and tree**—use it directly.
@@ -81,11 +82,11 @@ Dev smoke test: `ready --launch`, one `run --images all`, then `close_window` an
 Examples (use values from fresh observation):
 
 ```{{SHELL}}
-{{DESKTOP_COMMAND}} tasks --item 'done:Snapshot toolbar — read controls' --item 'in_progress:Click Settings — open config dialog' --item 'pending:Pick PNG — set format' --item 'pending:Click Export — save file' --thought 'Toolbar read -> clicking Settings'
-{{DESKTOP_COMMAND}} click --hwnd 123 --observation-id FRAME --name Settings --role Button --risk routine --reason 'Open config' --item 'done:Snapshot toolbar — read controls' --item 'done:Click Settings — open config dialog' --item 'in_progress:Pick PNG — set format' --item 'pending:Click Export — save file' --thought 'Settings open -> picking PNG'
+{{DESKTOP_COMMAND}} tasks --item 'done:Snapshot toolbar — read controls' --item 'in_progress:Click Settings — open config' --item 'pending:Pick PNG — set format' --item 'pending:Click Export — save file' --thought 'Toolbar read -> clicking Settings'
+{{DESKTOP_COMMAND}} click --hwnd 123 --observation-id FRAME --name Settings --role Button --risk routine --reason 'Open config' --item 'done:Snapshot toolbar — read controls' --item 'done:Click Settings — open config' --item 'in_progress:Pick PNG — set format' --item 'pending:Click Export — save file' --thought 'Settings open -> picking PNG'
 {{DESKTOP_COMMAND}} run --hwnd 123 --observation-id FRAME --reason 'Import, start and wait' --step click --name 'Choose files' --role Button --risk routine --step file_dialog --path 'OBSERVED_FILE_PATH' --action open --entry-method clipboard --settle-ms 600 --step click --name Start --role Button --risk routine --step wait --until 'Done' --timeout-ms 30000
 {{DESKTOP_COMMAND}} set_value --hwnd 123 --observation-id FRAME --index 9 --text 'Sample' --risk routine --reason 'Set the observed field'
-{{DESKTOP_COMMAND}} chain --hwnd 123 --observation-id FRAME --reason 'Open PATTERNS -> Clone in one shot' --thought 'Clicking PATTERNS menu then Clone via live OCR' --step click --ocr PATTERNS --step sleep --ms 80 --step click --ocr Clone
+{{DESKTOP_COMMAND}} chain --hwnd 123 --observation-id FRAME --reason 'PATTERNS -> Clone' --thought 'Open PATTERNS then Clone via OCR' --step click --ocr PATTERNS --step sleep --ms 80 --step click --ocr Clone
 {{DESKTOP_COMMAND}} run --hwnd 123 --observation-id FRAME --reason 'Pick a colour and draw two curves' --step click --name Green --role ListItem --risk routine --step drag --points '[[300,500],[360,470],[430,480],[500,450]]' --risk routine --step drag --points '[[300,560],[380,530],[460,545]]' --risk routine
 ```
 

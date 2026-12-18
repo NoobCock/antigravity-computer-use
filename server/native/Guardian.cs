@@ -40,14 +40,62 @@ namespace Axon {
         // grant. A frame whose app cannot be found (a minimised app can move
         // its CoreWindow out) keeps the frame host's identity, which policy
         // blocks, so it is refused rather than guessed.
+        // A minimised frame's CoreWindow becomes a top-level window of the app's
+        // own process; link it back by package AppUserModelID (#159/9425836).
         internal static int WindowProcess(IntPtr hwnd) {
             int pid; GetWindowThreadProcessId(hwnd, out pid);
             StringBuilder cls = new StringBuilder(64); Native.GetClassName(hwnd, cls, cls.Capacity);
             if (cls.ToString() != "ApplicationFrameWindow") return pid;
             IntPtr core = FindWindowEx(hwnd, IntPtr.Zero, "Windows.UI.Core.CoreWindow", null);
-            if (core == IntPtr.Zero) return pid;
+            if (core == IntPtr.Zero) return DetachedCoreProcess(hwnd, pid);
             int hosted; GetWindowThreadProcessId(core, out hosted);
             return hosted > 0 ? hosted : pid;
+        }
+        delegate bool TopProc(IntPtr h, IntPtr l);
+        [DllImport("user32.dll")] static extern bool EnumWindows(TopProc cb, IntPtr l);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
+        [DllImport("shell32.dll")] static extern int SHGetPropertyStoreForWindow(IntPtr h, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IPropertyStore store);
+        [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern int GetApplicationUserModelId(IntPtr process, ref uint length, StringBuilder id);
+        [DllImport("ole32.dll")] static extern int PropVariantClear(ref PropVariant v);
+        [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IPropertyStore { int GetCount(out uint c); int GetAt(uint i, out PropKey k); int GetValue(ref PropKey k, out PropVariant v); int SetValue(ref PropKey k, ref PropVariant v); int Commit(); }
+        [StructLayout(LayoutKind.Sequential)] struct PropKey { public Guid fmtid; public uint pid; }
+        [StructLayout(LayoutKind.Sequential)] struct PropVariant { public ushort vt; ushort r1, r2, r3; public IntPtr p; IntPtr p2; }
+        static string WindowAppId(IntPtr hwnd) {
+            try {
+                Guid iid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"); IPropertyStore store;
+                if (SHGetPropertyStoreForWindow(hwnd, ref iid, out store) != 0 || store == null) return null;
+                try {
+                    PropKey key = new PropKey { fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), pid = 5 }; PropVariant v;
+                    if (store.GetValue(ref key, out v) != 0) return null;
+                    try { return v.vt == 31 && v.p != IntPtr.Zero ? Marshal.PtrToStringUni(v.p) : null; } finally { PropVariantClear(ref v); }
+                } finally { Marshal.ReleaseComObject(store); }
+            } catch { return null; }
+        }
+        static string ProcessAppId(int pid) {
+            IntPtr h = OpenProcess(0x1000, false, pid);
+            if (h == IntPtr.Zero) return null;
+            try { uint n = 512; StringBuilder s = new StringBuilder(512); return GetApplicationUserModelId(h, ref n, s) == 0 ? s.ToString() : null; }
+            finally { CloseHandle(h); }
+        }
+        static int DetachedCoreProcess(IntPtr frame, int hostPid) {
+            string appId = WindowAppId(frame);
+            if (string.IsNullOrEmpty(appId)) return hostPid;
+            HashSet<int> owners = new HashSet<int>();
+            try {
+                EnumWindows(delegate(IntPtr h, IntPtr l) {
+                    StringBuilder c = new StringBuilder(64); GetClassNameW(h, c, c.Capacity);
+                    if (c.ToString() != "Windows.UI.Core.CoreWindow") return true;
+                    int owner; GetWindowThreadProcessId(h, out owner);
+                    if (owner > 0 && owner != hostPid && !owners.Contains(owner) && string.Equals(ProcessAppId(owner), appId, StringComparison.OrdinalIgnoreCase)) owners.Add(owner);
+                    return true;
+                }, IntPtr.Zero);
+            } catch { return hostPid; }
+            if (owners.Count != 1) return hostPid;
+            foreach (int owner in owners) return owner;
+            return hostPid;
         }
         internal static Dictionary<string, object> Identity(long hwnd) {
             int pid = WindowProcess(new IntPtr(hwnd));
@@ -351,9 +399,24 @@ namespace Axon {
                 text=System.Text.RegularExpressions.Regex.Replace(text,@"(\\+)$","$1$1");
                 args.Add("\""+text+"\"");
             }
-            ProcessStartInfo info=new ProcessStartInfo(file,String.Join(" ",args));info.UseShellExecute=false;
-            Process p=Process.Start(info);return new Dictionary<string,object>{{"pid",p.Id},{"path",file}};
+            // No handle inheritance so launched apps (Electron/Antigravity) don't inherit our stdio pipes.
+            string commandLine="\""+file+"\""+(args.Count>0?" "+String.Join(" ",args):"");
+            LaunchStartup startup=new LaunchStartup();startup.cb=Marshal.SizeOf(typeof(LaunchStartup));
+            LaunchProcessInfo started;
+            if(!CreateProcessW(file,new StringBuilder(commandLine),IntPtr.Zero,IntPtr.Zero,false,0x10,IntPtr.Zero,null,ref startup,out started)){
+                int error=Marshal.GetLastWin32Error();
+                if(error==740)throw new AxonError("launch_failed","This application needs administrator rights, so it was not started.","Ask the human to start it.");
+                throw new AxonError("launch_failed",new System.ComponentModel.Win32Exception(error).Message,null);
+            }
+            CloseHandle(started.hThread);CloseHandle(started.hProcess);
+            return new Dictionary<string,object>{{"pid",started.dwProcessId},{"path",file}};
         }
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct LaunchStartup { public int cb; public string lpReserved, lpDesktop, lpTitle; public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags; public short wShowWindow, cbReserved2; public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct LaunchProcessInfo { public IntPtr hProcess, hThread; public int dwProcessId, dwThreadId; }
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool CreateProcessW(string app, StringBuilder commandLine, IntPtr processAttributes, IntPtr threadAttributes, bool inheritHandles, uint flags, IntPtr environment, string directory, ref LaunchStartup startup, out LaunchProcessInfo info);
     }
 
     internal static class NativeStopReceipt {
@@ -486,6 +549,33 @@ namespace Axon {
         string ApprovalFile {get {return Path.Combine(Path.GetDirectoryName(ControlFence.FileName),"guardian-approvals.json");}}
         ApprovalMemory Approvals() {if(remembered==null)remembered=ApprovalMemory.Load(ApprovalFile,ApprovalMemory.Now());return remembered;}
         void ClearGrants() {grants.Clear();clickGrants.Clear();}
+        // Human's foreground window when a task started; clean End restores it only if a driven window is still in front (#158).
+        IntPtr frontBefore=IntPtr.Zero;uint frontBeforePid;DateTime frontBeforeStart;
+        void RememberFront() {
+            frontBefore=IntPtr.Zero;
+            try{
+                IntPtr fg=Native.GetForegroundWindow();if(fg==IntPtr.Zero)return;
+                IntPtr root=Native.GetAncestor(fg,2);if(root==IntPtr.Zero)root=fg;
+                uint pid;Native.GetWindowThreadProcessId(root,out pid);
+                if(pid==0||pid==(uint)Process.GetCurrentProcess().Id||Overlay.IsAnyOverlayWindow(root))return;
+                using(var p=Process.GetProcessById((int)pid)){frontBeforeStart=p.StartTime;}
+                frontBeforePid=pid;frontBefore=root;
+            }catch{frontBefore=IntPtr.Zero;}
+        }
+        bool ReturnFront(object[] drove) {
+            try{
+                IntPtr previous=frontBefore;if(previous==IntPtr.Zero||drove==null)return false;
+                var ours=new HashSet<long>();foreach(object o in drove)ours.Add(Convert.ToInt64(o));
+                IntPtr fg=Native.GetForegroundWindow();if(fg==IntPtr.Zero)return false;
+                if(!ours.Contains((long)fg)&&!ours.Contains((long)Native.GetAncestor(fg,2))&&!ours.Contains((long)Native.GetAncestor(fg,3)))return false;
+                if(ours.Contains((long)previous))return false;
+                if(!Native.IsWindow(previous)||!Native.IsWindowVisible(previous)||Native.IsIconic(previous)||Native.IsCloaked(previous))return false;
+                uint pid;Native.GetWindowThreadProcessId(previous,out pid);if(pid!=frontBeforePid)return false;
+                using(var p=Process.GetProcessById((int)pid)){if(p.StartTime!=frontBeforeStart)return false;}
+                if(Native.GetForegroundWindow()!=fg)return false;
+                return Native.ForceForeground(previous);
+            }catch{return false;}
+        }
         Form activePrompt; bool captureHidden; bool captureExcluded; bool recordVisuals;
         bool controlsRequested, initialized; DateTime controlsUntil=DateTime.MaxValue;
         long visibilityEpoch,stopEpoch;
@@ -555,7 +645,8 @@ namespace Axon {
                 }
                 if(leaseAbandoned)try {ControlFence.Recover();}catch {}
                 registered = RegisterHotKey(Handle, 1, 0x4003, 0x7B);
-                if (!registered) { Emit(new { ev="error", message="Ctrl+Alt+F12 is unavailable; refusing control" }); return false; }
+                if (!registered && RegisterHotKey(Handle, 1, 0x4007, 0x7B)) { registered = true; StopHotkeyName = "Ctrl+Alt+Shift+F12"; }
+                if (!registered) { Emit(new { ev="error", code="stop_hotkey_unavailable", message="Ctrl+Alt+F12 and Ctrl+Alt+Shift+F12 are both unavailable, so the emergency Stop hotkey cannot work; refusing control. Another program is holding them: often Intel's graphics hotkeys (igfxEM.exe), another app's computer-use helper, or an older copy of Computer Use." }); return false; }
                 pauseRegistered = RegisterHotKey(Handle, 2, 0x4003, 0x7A);
                 // Reinstall the hooks for every activation: Windows can remove a
                 // low-level hook silently after a slow callback, and HooksOk
@@ -569,14 +660,14 @@ namespace Axon {
                         ThreadPool.QueueUserWorkItem(delegate { Emergency("escape"); });
                     }
                 };
-                if (!Presence.HooksOk) { Emit(new { ev="error", message="Physical-input monitoring unavailable" }); UnregisterHotKey(Handle,1);if(pauseRegistered)UnregisterHotKey(Handle,2);Presence.Stop();return false; }
+                if (!Presence.HooksOk) { Emit(new { ev="error", code="input_monitoring_unavailable", message="Physical-input monitoring is unavailable here, so Esc cannot stop the agent; refusing control." }); UnregisterHotKey(Handle,1);if(pauseRegistered)UnregisterHotKey(Handle,2);Presence.Stop();return false; }
                 Overlay.Configure(1, "Antigravity", 0); Overlay.Start(true);
                 Overlay.RecordVisuals(recordVisuals);
                 SetState(ControlFence.LatchBlocks(StopLatch)?"stopped":"idle");
                 DismissControls();
                 initialized=true;
                 Emit(new {ev="settings",takeover_mode=takeover.Mode,record_visuals=recordVisuals,permanent_takeover=permanentTakeover,idle_guard_seconds=idleGuardSeconds});
-                Emit(new { ev="ready", pid=Process.GetCurrentProcess().Id, hotkey=true, pause_hotkey=pauseRegistered, presence=true,desktop_context=DesktopContext.Inspect(),clear_stop=true,session_reason=true,remembered_approvals=true,access_tiers=true,prompt_card=true,permanent_takeover=true,pause_resume=true,idle_guard=true,task_hud=true });
+                Emit(new { ev="ready", pid=Process.GetCurrentProcess().Id, hotkey=true, stop_hotkey=StopHotkeyName, pause_hotkey=pauseRegistered, presence=true,desktop_context=DesktopContext.Inspect(),clear_stop=true,session_reason=true,remembered_approvals=true,access_tiers=true,prompt_card=true,permanent_takeover=true,pause_resume=true,idle_guard=true,task_hud=true });
                 Thread reader = new Thread(Read); reader.IsBackground = true; reader.Start();
                 return true;
         }
@@ -669,11 +760,12 @@ namespace Axon {
             else {m.Line1=host+" is ready";m.Line2="Not controlling anything";m.Slot=2;}
             return m;
         }
+        internal static string StopHotkeyName = "Ctrl+Alt+F12";
         internal static string StopReason(string reason) {
             switch(reason) {
                 case "escape":return "You pressed Esc";
                 case "button":return "You pressed Stop";
-                case "hotkey":return "You pressed Ctrl+Alt+F12";
+                case "hotkey":return "You pressed "+StopHotkeyName;
                 case "input_desktop_changed":return "The screen was locked or switched";
                 case "cursor_watchdog_failed":case "watchdog_unavailable":case "guard_persistence_failed":return "A safety check failed";
                 default:return "The task was ended";
@@ -734,7 +826,7 @@ namespace Axon {
             if(m.Slot!=shownSlot) {
                 shownSlot=m.Slot;
                 stopButton.AccessibleName=m.Slot==2?"Hide controls":"Stop computer use (Esc)";
-                tips.SetToolTip(stopButton,m.Slot==2?"Hide controls":m.Slot==1?"Stop computer use · Esc or Ctrl+Alt+F12":"");
+                tips.SetToolTip(stopButton,m.Slot==2?"Hide controls":m.Slot==1?"Stop computer use · Esc or "+StopHotkeyName:"");
                 stopButton.Cursor=m.Slot==0?Cursors.Default:Cursors.Hand;
                 modeButton.AccessibleName="Settings";tips.SetToolTip(modeButton,"Settings");
             }
@@ -1363,7 +1455,7 @@ namespace Axon {
                 string detail=click
                     ?"C:\\Program Files\\WindowsApps\\Microsoft.WindowsTerminal_8wekyb3d8bbwe\\WindowsTerminal.exe\r\nPID 9120\r\n\r\nTask: Read the build output and press the Run button."
                     :"C:\\Windows\\System32\\notepad.exe\r\nPID 18244\r\n\r\nTask: Type the meeting notes into Notepad and save them.";
-                detail+="\r\n\r\nIts screenshots and accessibility text go to Antigravity's configured model. Ordinary actions run autonomously. Consequential effects need a separate confirmation. Your real mouse/keyboard will be used. Esc or Ctrl+Alt+F12 stops. Use a disposable account/VM for important data.";
+                detail+="\r\n\r\nIts screenshots and accessibility text go to Antigravity's configured model. Ordinary actions run autonomously. Consequential effects need a separate confirmation. Your real mouse/keyboard will be used. Esc or "+StopHotkeyName+" stops. Use a disposable account/VM for important data.";
                 return new AccessPrompt(detail,scale,highContrast,bar,DesktopVisuals.PromptApp.For(click?"click":"full",click?"Windows Terminal":"Notepad",!click),"Allow Antigravity to use this app?");
             }
             // The text's height at the box's width, as the box itself wraps it.
@@ -1817,6 +1909,7 @@ namespace Axon {
                 return;
             }
             if (op == "shutdown") { normalClose=state=="idle";Close();return; }
+            if (op == "remember_foreground") { RememberFront(); return; }
             if (op == "end") {
                 ClearGrants(); approvedRealEvents=-1; ClearTaskUi(true); SetState(state=="stopped"||state=="paused"?state:"idle");DismissControls();
                 string nonce=m.ContainsKey("end_nonce")?Convert.ToString(m["end_nonce"]):null;
@@ -1824,8 +1917,10 @@ namespace Axon {
                     bool exited=WorkersExited(2000),clean=false;
                     try{clean=exited&&!InputLedger.HasHeld()&&AtomicFile.ReadAllText(ControlFence.FileName).StartsWith(state+"|",StringComparison.Ordinal)&&state!="active"&&!BarShown;}catch{}
                     if(!clean){Emergency();DismissControls();}
-                    Emit(new {id=id,state=state,end_nonce=nonce,guardian_pid=Process.GetCurrentProcess().Id,guard_file=Path.GetFileName(ControlFence.FileName),workers_stopped=exited,input_cleanup_confirmed=clean,controls_visible=BarShown});
-                }else Emit(new {id=id,state=state,controls_visible=BarShown});
+                    bool returned=clean&&state=="idle"&&m.ContainsKey("restore_windows")&&ReturnFront(m["restore_windows"] as object[]);
+                    frontBefore=IntPtr.Zero;
+                    Emit(new {id=id,state=state,end_nonce=nonce,guardian_pid=Process.GetCurrentProcess().Id,guard_file=Path.GetFileName(ControlFence.FileName),workers_stopped=exited,input_cleanup_confirmed=clean,controls_visible=BarShown,focus_returned=returned});
+                }else {frontBefore=IntPtr.Zero;Emit(new {id=id,state=state,controls_visible=BarShown});}
                 return;
             }
             if (op == "capture") {

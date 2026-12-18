@@ -31,7 +31,11 @@ export class TaskOwnership {
   if(name==='computer_end'&&!this.owner&&state?.recovered_task===true)return;
   if(this.owner&&!this.owner.used&&this.now()>this.owner.until)this.owner=null;
   const owner=this.owner;
-  if(!owner)denied('task_required','Run ready once and use its task_token with --task on subsequent task commands.');
+  // A well-formed token with no task held is stale: its task ended, or the
+  // controller restarted. Say so; "run ready once" read as a usage error.
+  if(!owner)denied('task_required',typeof token==='string'&&/^[a-f0-9]{64}$/.test(token)
+   ?'This task token is no longer valid: its task ended or the controller restarted. Run ready to start a fresh task and use its new task_token.'
+   :'Run ready once and use its task_token with --task on subsequent task commands.');
   if(typeof token!=='string'||!/^[a-f0-9]{64}$/.test(token)||token.length!==64||!timingSafeEqual(Buffer.from(token),Buffer.from(owner.token)))denyOwned(state,'This call does not own the current task. Wait for its owner to end it; emergency Stop remains available.');
   owner.used=true;
  }
@@ -54,4 +58,12 @@ export class TaskOwnership {
    &&!(state?.approved_apps?.length)&&state?.held_resources?.input_held!==true&&!(state?.held_resources?.grants>0);
  }
  ended(){this.owner=null;}
+ // A ready that failed before opening a task (storage, coordination or
+ // permission refusal) used to leave its used token as the owner. Nothing
+ // could release it, so every later ready waited 45 s for "another agent's
+ // task" and returned task_owned until the controller restarted.
+ settleReady(state){
+  if(this.owner?.used&&state?.task_open===false&&state.recovered_task!==true&&['idle','stopped'].includes(state.state)&&
+   !state.approved_apps?.length&&!(state.held_resources?.grants>0)&&state.held_resources?.input_held!==true)this.owner=null;
+ }
 }

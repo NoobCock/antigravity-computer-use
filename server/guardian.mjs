@@ -1,5 +1,5 @@
 import {spawn} from 'node:child_process';
-import {createInterface} from 'node:readline';
+import {lfLines} from './lf-lines.mjs';
 import {EventEmitter} from 'node:events';
 import {ensureHost} from './build.mjs';
 import path from 'node:path';
@@ -22,10 +22,11 @@ export class Guardian extends EventEmitter {
     proc.stdin.on('error',()=>{
       if(this.proc!==proc||this.closing||this.expectedIdleExit||this.pipeFailed)return;
       this.pipeFailed=true;this.state='stopped';
+      if(!this.initialized)try{this.emit('state','idle','guardian_start_failed');}catch{}
       // A successful write only queues bytes; an asynchronous pipe error can
       // still mean Stop or another request was never delivered to the guardian.
       // Invalidate control immediately instead of waiting for request timeouts.
-      try{this.emit('state','stopped','guardian_unresponsive');}catch{}
+      if(this.initialized)try{this.emit('state','stopped','guardian_unresponsive');}catch{}
       for(const p of this.pending.values()){clearTimeout(p.timer);p.reject(Object.assign(Error('Local controls pipe failed; delivery and Stop are unconfirmed. Inspect status and do not replay.'),{code:'guardian_write_failed'}));}this.pending.clear();
       if(!this.initialized){clearTimeout(this.bootTimer);this.bootReject(failure('guardian_start_failed','Local controls pipe failed during startup. Inspect diagnostics before retrying.'));try{proc.kill();}catch{}}
     });
@@ -34,11 +35,11 @@ export class Guardian extends EventEmitter {
       this.ready=resolve;this.bootReject=reject;
       this.bootTimer=setTimeout(()=>{reject(failure('guardian_start_timeout','Local controls did not become ready. Use diagnostics; do not repeat startup.'));proc.kill();},this.bootTimeout);
     });
-    createInterface({input:proc.stdout}).on('line',line=>{
+    lfLines(proc.stdout).on('line',line=>{
       if(this.proc!==proc||this.pipeFailed)return;
       let m;try{m=JSON.parse(line);}catch{return;}
-      if(m.ev==='ready'){clearTimeout(this.bootTimer);this.initialized=true;this.pid=m.pid;this.capabilities={clear_stop:m.clear_stop===true,session_reason:m.session_reason===true,remembered_approvals:m.remembered_approvals===true,access_tiers:m.access_tiers===true,permanent_takeover:m.permanent_takeover===true,pause_resume:m.pause_resume===true,idle_guard:m.idle_guard===true,task_hud:m.task_hud===true};this.ready();}
-      if(m.ev==='error'){clearTimeout(this.bootTimer);this.bootReject(failure(['desktop_context_unavailable','input_lease_held','input_lease_unavailable'].includes(m.code)?m.code:'guardian_start_failed',m.message));proc.kill();}
+      if(m.ev==='ready'){clearTimeout(this.bootTimer);this.initialized=true;this.everInitialized=true;this.stopHotkey=typeof m.stop_hotkey==='string'?m.stop_hotkey.slice(0,40):'Ctrl+Alt+F12';this.pid=m.pid;this.capabilities={clear_stop:m.clear_stop===true,session_reason:m.session_reason===true,remembered_approvals:m.remembered_approvals===true,access_tiers:m.access_tiers===true,permanent_takeover:m.permanent_takeover===true,pause_resume:m.pause_resume===true,idle_guard:m.idle_guard===true,task_hud:m.task_hud===true};this.ready();}
+      if(m.ev==='error'){clearTimeout(this.bootTimer);this.bootReject(Object.assign(failure(['desktop_context_unavailable','input_lease_held','input_lease_unavailable','stop_hotkey_unavailable','input_monitoring_unavailable'].includes(m.code)?m.code:/^Ctrl\+Alt\+F12 is unavailable/.test(String(m.message))?'stop_hotkey_unavailable':/^Physical-input monitoring/.test(String(m.message))?'input_monitoring_unavailable':'guardian_start_failed',typeof m.message==='string'?m.message.slice(0,300):m.message),{native_code:typeof m.code==='string'?m.code.slice(0,64):null}));proc.kill();}
       if(m.ev==='state'){this.state=m.state;this.customCursor=m.custom_cursor;this.emit('state',m.state,m.reason);}
       if(m.ev==='human_resume'||m.ev==='host_resume')this.emit('resume',m.state,m.ev);
       if(m.ev==='human_end'&&m.state==='stopped')this.emit('human_end');
@@ -47,8 +48,9 @@ export class Guardian extends EventEmitter {
     });
     proc.on('close',(code,signal)=>{
       if(this.proc!==proc)return;
+      const neverReady=!this.initialized&&!this.expectedIdleExit;
       clearTimeout(this.bootTimer);this.lastExit={code,signal};this.bootReject(failure('guardian_exited','Local controls exited before readiness. Run diagnostics; restarting cannot clear Stop.'));this.initialized=false;
-      this.proc=null;this.cleanupFailed=false;this.pipeFailed=false;this.state=this.expectedIdleExit?'idle':'stopped';this.emit('state',this.state,this.expectedIdleExit?'normal_shutdown':'guardian_exited');
+      this.proc=null;this.cleanupFailed=false;this.pipeFailed=false;this.state=this.expectedIdleExit||neverReady?'idle':'stopped';this.emit('state',this.state,this.expectedIdleExit?'normal_shutdown':neverReady?'guardian_start_failed':'guardian_exited');
       for(const p of this.pending.values()){clearTimeout(p.timer);p.reject(new Error('Permission UI closed'));}this.pending.clear();
     });
     proc.on('error',e=>{if(this.proc!==proc)return;clearTimeout(this.bootTimer);this.bootReject(failure('guardian_spawn_failed',e.message));});
@@ -95,12 +97,12 @@ export class Guardian extends EventEmitter {
       throw Object.assign(Error('Native Stop acknowledgement did not match this request, process and cleanup context.'),{code:'guardian_stop_unconfirmed'});
     return reply;
   }
-  async endAcknowledged(nonce,{timeoutMs=5000}={}){
+  async endAcknowledged(nonce,{timeoutMs=5000,restore_windows}={}){
     if(typeof nonce!=='string'||nonce.length!==32||!/^[a-f0-9]{32}$/.test(nonce))throw Error('Invalid internal End nonce');
     const proc=this.proc;
     const unconfirmed=()=>Object.assign(Error('Native End cleanup was not confirmed by the original controls process.'),{code:'guardian_end_unconfirmed'});
     if(!proc||!this.initialized||this.pipeFailed||this.cleanupFailed||this.closing)throw unconfirmed();
-    const reply=await this.request({op:'end',end_nonce:nonce},{timeoutMs,existingProcess:proc});
+    const reply=await this.request({op:'end',end_nonce:nonce,...(Array.isArray(restore_windows)?{restore_windows}:{})},{timeoutMs,existingProcess:proc});
     if(this.proc!==proc||this.pipeFailed||!this.initialized||reply.end_nonce!==nonce||!['idle','paused','stopped'].includes(reply.state)||reply.guardian_pid!==proc.pid||reply.guard_file!==path.basename(this.env.AGCU_GUARD_FILE||'')||reply.workers_stopped!==true||reply.input_cleanup_confirmed!==true||reply.controls_visible!==false)throw unconfirmed();
     return reply;
   }

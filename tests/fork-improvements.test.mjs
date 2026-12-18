@@ -884,3 +884,64 @@ test('glow strips stay aligned after shift+rebase and custom-UI clicks auto-fore
     fs.rmSync(runtime.guardFile, {force: true});
   }
 });
+
+test('ported upstream fixes: lfLines U+2028/U+2029, placeholder sibling, blind titlebar, optional steps and window_state', async () => {
+  const {PassThrough} = await import('node:stream');
+  const {lfLines} = await import('../server/lf-lines.mjs');
+  const {queryNodes} = await import('../server/runtime.mjs');
+  const {blindTreeNote} = await import('../server/render.mjs');
+
+  // 1. lfLines keeps U+2028 and U+2029 inside JSON lines intact
+  const stream = new PassThrough();
+  const lines = [];
+  lfLines(stream).on('line', l => lines.push(l));
+  stream.end('{"text":"a\u2028b\u2029c"}\r\n{"ok":true}\n');
+  assert.equal(lines.length, 2);
+  assert.equal(JSON.parse(lines[0]).text, 'a\u2028b\u2029c');
+
+  // 2. queryNodes returns the preceding Edit/ComboBox beside a matched placeholder Text
+  const nodes = [
+    {i: 0, role: 'Window', name: 'Chat', depth: 0},
+    {i: 1, role: 'ComboBox', name: 'Message input', depth: 1},
+    {i: 2, role: 'Text', name: 'Ask anything', depth: 1}
+  ];
+  const matched = queryNodes(nodes, 'Ask anything');
+  assert.ok(matched.some(n => n.i === 1 && n.role === 'ComboBox'));
+
+  // 3. blindTreeNote ignores TitleBar chrome
+  const blind = blindTreeNote({nodes: [
+    {i: 0, role: 'Window', name: 'App', depth: 0},
+    {i: 1, role: 'TitleBar', name: 'App', depth: 1},
+    {i: 2, role: 'Button', name: 'Close', depth: 2}
+  ]});
+  assert.match(blind, /BLIND TREE/);
+
+  // 4. --optional skips missing target in chain/run and window_state minimize returns restore_before_observing
+  const {runtime} = makeMockRuntime();
+  const driver = runtime.driver;
+  const origCall = driver.call.bind(driver);
+  driver.call = async (op, args) => {
+    if (op === 'window_state') return {result: {state_before: 'normal', state: 'minimized', requested: 'minimize', matched: true}};
+    if (op === 'click') return {result: {point: [50, 20], method: 'physical'}};
+    return origCall(op, args);
+  };
+  try {
+    await runtime.ready();
+    const obs = await call(runtime, 'computer_snapshot', {hwnd: 77, with_image: false, reason: 'Check optional'});
+    const parsed = parseRunArguments(describeCommand('chain').inputSchema, [
+      '--hwnd', '77', '--observation-id', obs.metadata.observation_id, '--reason', 'Optional dismiss then click File',
+      '--step', 'click', '--name', 'NonexistentPopup', '--optional',
+      '--step', 'click', '--name', 'File'
+    ], describeCommand, {maxSteps: 24});
+    const out = await call(runtime, 'computer_chain', parsed);
+    assert.equal(out.batch.optional_skipped, 1);
+    assert.equal(out.batch.completed[0].optional_skipped, true);
+    assert.equal(out.batch.completed[1].ok, true);
+
+    const minRes = await call(runtime, 'computer_window_state', {hwnd: 77, state: 'minimize', reason: 'Minimize app'});
+    assert.equal(minRes.result.state, 'minimized');
+    assert.equal(minRes.next_action, 'restore_before_observing');
+  } finally {
+    fs.rmSync(runtime.guardFile, {force: true});
+  }
+});

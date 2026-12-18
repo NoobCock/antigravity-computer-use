@@ -83,7 +83,18 @@ export function parseRunArguments(schema,words,describe,options={}){
  }
  if(groups.length>maxSteps)bad(maxSteps===8?'A batch accepts at most eight steps.':`A chain accepts at most ${maxSteps} steps.`);
  root.steps=groups.map(({kind,words},i)=>{
+  // --optional belongs to the batch, not to the step's own command.
+  let optional;const own=[];
+  for(let j=0;j<words.length;j++){
+   const m=/^--optional(?:=(.*))?$/.exec(words[j]);if(!m){own.push(words[j]);continue;}
+   if(optional!==undefined)bad('Duplicate argument optional.');
+   let v=m[1];if(v===undefined&&['true','false'].includes(words[j+1]))v=words[++j];
+   if(v!==undefined&&!['true','false'].includes(v))bad('--optional must be true or false.');
+   optional=v===undefined||v==='true';
+  }
+  words=own;
   const step=parseArguments(describe(kind).inputSchema,words,{...options,defaultImage:i===groups.length-1});
+  if(optional!==undefined)step.optional=optional;
   if(Object.hasOwn(step,'hwnd')||Object.hasOwn(step,'observation_id'))bad('A batch step cannot replace its owner or frame.');
   return {kind,...step};
  });return root;

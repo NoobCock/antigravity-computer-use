@@ -20,7 +20,7 @@ import {settleOrphanMacStop,writeMacControllerMarker,clearConfirmedStop,currentS
 import {writeAtomicJSON,readTaskRecord} from './atomic-json.mjs';
 import {loadConversationApprovals,saveConversationApprovals} from './conversation-approvals.mjs';
 
-const input=new Set(['move','click','type','set_value','key','scroll','drag','focus','fit_window','resize_window','close_window','paste','paste_files','clipboard','open','file_dialog']);
+const input=new Set(['move','click','type','set_value','key','scroll','drag','focus','fit_window','resize_window','window_state','close_window','paste','paste_files','clipboard','open','file_dialog']);
 const fail=(code,message)=>{throw new HostError(code,message,null);};
 // Post-launch observation settles on the app's main window (#72).
 const LAUNCH_SETTLE_MS=1200,LAUNCH_SETTLE_LIMIT_MS=5000,SMALL_WINDOW=[480,320];
@@ -193,10 +193,16 @@ export function comparableView(tree){
 export function queryNodes(nodes,query){
  const needle=String(query||'').trim().toLowerCase();if(!needle)return nodes;
  const selected=new Set();
- for(const node of nodes){
+ for(const [at,node] of nodes.entries()){
   if(![node.name,node.text,node.value,node.role].some(v=>String(v??'').toLowerCase().includes(needle)))continue;
   const context=Number.isInteger(node.depth)&&node.depth>=0?subtreeNodes(nodes,node.i):null;
   for(const entry of context||[node])selected.add(entry.i);
+  // Chat boxes draw their placeholder as a Text node beside an Edit/ComboBox (#157).
+  if(node.role==='Text'&&Number.isInteger(node.depth)){
+   let k=at-1;while(k>=0&&nodes[k].depth>node.depth)k--;
+   const before=nodes[k];
+   if(before&&before.depth===node.depth&&['Edit','ComboBox'].includes(before.role))for(const entry of subtreeNodes(nodes,before.i)||[before])selected.add(entry.i);
+  }
  }
  return nodes.filter(node=>selected.has(node.i));
 }
@@ -292,6 +298,7 @@ export class Runtime {
       if(previousState==='paused'&&s==='active'){this.deadline=Date.now()+contract.session_ms;this.sessionExpired=false;}
       this.state=s;
       if((reason==='guardian_exited'&&previousState!=='idle'||reason==='guardian_unresponsive')&&this.latchFile)try{persistRecoveryStop(this.latchFile,this.recoveredTask&&this.priorGuard?this.priorGuard:path.basename(this.guardFile),{unconfirmed:reason==='guardian_unresponsive'||priorStopUnconfirmed});}catch{}
+      if(s==='stopped'&&reason==='guardian_exited'&&previousState==='idle'&&!this.taskOpen&&this.latchFile&&!readStopLatch(this.latchFile))try{persistStopLatch(this.latchFile);}catch{}
       if(s==='stopped'&&this.latchFile){try{const latch=readStopLatch(this.latchFile);if(!latch||latch.value!=='stopped'&&!latch.unconfirmed)throw Error('invalid latch');if(latch.unconfirmed&&!persistenceFailure(reason))this.lastControlReason='guardian_stop_unconfirmed';}catch{this.lastControlReason='stop_persistence_failed';this.diagnosticError='stop_persistence_failed';}}
       if(reason==='guardian_unresponsive'&&!persistenceFailure(this.lastControlReason))this.lastControlReason='guardian_stop_unconfirmed';
       if(reason==='guardian_exited'&&this.privateDataStorage===true)new Incidents(dataDir()).recordSerialized('computer_guardian',{state:s,error:{code:'guardian_exited'},guardian_exit:this.guardian.lastExit}).catch(()=>{this.diagnosticError='private_diagnostic_storage_unavailable';});
@@ -318,6 +325,7 @@ export class Runtime {
     if(this.finishing)fail('cleanup_in_progress','Task cleanup is still pending. Wait for its result before starting another task.');
     if(this.taskOpen&&this.taskDurable)return;
     this.taskOpen=true;this.taskDurable=false;this.taskOpenedAt=Date.now();this.lastActivityAt=this.taskOpenedAt;
+    this.taskWindows??=new Set();
     try{
       if(this.taskFile){
         // An empty native ledger is evidence that a task that only moved the
@@ -551,9 +559,10 @@ export class Runtime {
       if(this.state==='stopped'&&persistenceFailure(this.lastControlReason))return {...this.status(),ready:false,controls_visible:controls.controls_visible??null,next_action:'inspect_stop_persistence_without_restart',replay_allowed:false,error:{code:this.lastControlReason,message:'Control is stopped because native control storage failed. Inspect private storage; do not restart or send input.'}};
       const visible=controls.controls_visible===true;
       if(!visible)throw Object.assign(Error('Local controls did not report a visible bar.'),{code:'guardian_controls_not_visible'});
+      if(taskStarted&&process.platform==='win32')try{this.guardian.send({op:'remember_foreground'});}catch{}
       await Runtime.prototype.applyHudArgs.call(this,readyArgs);
       const isReady=visible&&this.state!=='stopped'&&this.state!=='paused'&&!this.recoveredTask;
-      return {...this.status(),session_handle:this.sessionHandle,task_started:taskStarted,update_notice:updateNotice(dataDir()),ready:isReady,controls_visible:visible,desktop_context:controls.desktop_context,...(['native_liquid_glass','visual_effect_fallback'].includes(controls.material_backend)?{visual_material:controls.material_backend}:{}),guardian_running:!!this.guardian.proc,guardian_exit:this.guardian.lastExit??null,
+      return {...this.status(),session_handle:this.sessionHandle,task_started:taskStarted,update_notice:updateNotice(dataDir()),ready:isReady,controls_visible:visible,desktop_context:controls.desktop_context,...(this.guardian.stopHotkey&&this.guardian.stopHotkey!=='Ctrl+Alt+F12'?{stop_hotkey:this.guardian.stopHotkey}:{}),...(['native_liquid_glass','visual_effect_fallback'].includes(controls.material_backend)?{visual_material:controls.material_backend}:{}),guardian_running:!!this.guardian.proc,guardian_exit:this.guardian.lastExit??null,
         ...(isReady?Runtime.prototype.hudStatusFields.call(this):{}),
         ...(this.state==='stopped'&&!(this.lastControlReason==='input_cleanup_failed'||this.driver?.inputMayBeHeld===true)?{replay_allowed:false,error:{code:'native_latch_still_enforced',message:'These native controls still hold Stop after a restart. Update the installation; this build needs the native change described in CLAUDE-STYLE-CONTROL.md. No input was sent.'}}:{}),
         next_action:this.state==='stopped'?(this.lastControlReason==='input_cleanup_failed'||this.driver?.inputMayBeHeld===true?'inspect_input_cleanup':'native_update_required'):this.state==='paused'?'ask_human_before_resume':this.recoveredTask?'inspect_recovered_task':'discover_or_launch'};
@@ -561,7 +570,7 @@ export class Runtime {
       // A refused second copy never had controls and sent nothing, so the
       // task this call opened is closed again; a later end has nothing to do.
       if(error.code==='input_lease_held'&&taskStarted&&!this.dispatchStarted){try{if(this.taskFile)writeAtomicJSON(this.taskFile,{schema:1,open:false});this.taskOpen=false;}catch{}}
-      this.recoveryVisibility=controls?.controls_visible===false?false:null;this.recoveryFailure={code:error.code||'guardian_unavailable',message:error.code==='input_lease_held'?'Another copy of Computer Use is controlling this PC; multiple copies are not supported yet. Close the other copy (or end its task), then run ready again. No input was sent.':error.code==='desktop_context_unavailable'?'Start the installed local launcher on the visible desktop. No desktop was switched and Stop remains latched.':'Local controls failed to start. Run diagnostics; do not repeat launch commands.'};return unavailable();}
+      this.recoveryVisibility=controls?.controls_visible===false?false:null;this.recoveryFailure={code:error.code||'guardian_unavailable',message:error.code==='input_lease_held'?'Another copy of Computer Use is controlling this PC; multiple copies are not supported yet. Close the other copy (or end its task), then run ready again. No input was sent.':error.code==='desktop_context_unavailable'?'Start the installed local launcher on the visible desktop. No desktop was switched and Stop remains latched.':error.code==='stop_hotkey_unavailable'?'Another program is holding Ctrl+Alt+F12 and Ctrl+Alt+Shift+F12 (often Intel igfxEM.exe or an older Computer Use). Free one hotkey, then run end and ready. No input was sent.':error.code==='input_monitoring_unavailable'?'Windows did not allow physical-input monitoring here, so Esc could not stop the agent. Start the installed launcher on the normal desktop, then run end and ready. No input was sent.':'Local controls failed to start'+(error.native_code!==undefined&&error.message?' ('+error.message+')':'')+'. No input was sent. Run end to close this task; run diagnostics before trying again.'};return unavailable();}
   }
   // The human stop that still holds ready back, or null.
   humanStopHold(now=Date.now()){
@@ -763,7 +772,8 @@ export class Runtime {
       const prior=failures.get(handle);
       if(prior&&prior.code===code&&!prior.recoveryCleared){
         prior.attempts+=1;
-        throw Object.assign(Error(`Repeated poll of unavailable window refused (${code}). ${message}`),{code,repeated_failure:true,recovery_attempts_remaining:0});
+        const focusLeft=prior.recoverable&&!prior.recoveryTried&&prior.attempts<=3;
+        throw Object.assign(Error(focusLeft?`Observing again cannot restore this window (${code}). Run focus on it once, then observe.`:`Repeated poll of unavailable window refused (${code}). ${message}`),{code,repeated_failure:true,recovery_attempts_remaining:focusLeft?1:0});
       }
       if(prior&&prior.code===code&&prior.recoveryCleared){
         prior.attempts+=1;prior.recoveryCleared=false;
@@ -916,7 +926,9 @@ export class Runtime {
     // Per-app access tier, enforced against the target before any input.
     if(w){const refusal=accessRefusal(accessTier(w,Runtime.prototype.callerPolicy.call(this)),op,args);if(refusal)throw Object.assign(Error(refusal.message),{code:refusal.code,tier:accessTier(w,Runtime.prototype.callerPolicy.call(this))});}
     if(op==='resize_window'&&process.platform==='darwin')fail('unsupported_action','resize_window is not available on macOS yet. No window was changed.');
-    if(op==='focus'||op==='fit_window'||op==='resize_window'){
+    if(op==='window_state'&&!['minimize','maximize','restore'].includes(args.state))fail('bad_arguments','state must be minimize, maximize or restore. No window was changed.');
+    if(op==='window_state'&&args.state==='maximize'&&process.platform==='darwin')fail('unsupported_action','Maximise is not available on macOS yet. Use fit_window to fill the screen; no window was changed.');
+    if(op==='focus'||op==='fit_window'||op==='resize_window'||op==='window_state'){
       if(w?.fullscreen)throw Object.assign(Error('Bring the approved window out of macOS full-screen mode yourself before focusing or fitting it. No Space switch was performed.'),{code:'window_fullscreen',recovery_attempts_remaining:0});
       if(w?.other_desktop)throw Object.assign(Error('Bring the approved window to the current virtual desktop before fitting or focusing it. No desktop switch was performed.'),{code:'other_desktop',recovery_attempts_remaining:0});
       const failures=(this.windowFailures??=new Map());
@@ -925,7 +937,7 @@ export class Runtime {
         if(prior.recoveryTried)throw Object.assign(Error(`Bounded recovery attempt already used for this window (${prior.code}). Wait for human recovery instead of polling repeatedly.`),{code:prior.code,repeated_failure:true,recovery_attempts_remaining:0});
         prior.recoveryTried=true;prior.recoveryCleared=true;
       }
-      if(op==='fit_window'||op==='resize_window')this.frames.clear();
+      if(op==='fit_window'||op==='resize_window'||op==='window_state')this.frames.clear();
     }
     const generation=this.generation;
     const hasInlineTasks=Array.isArray(args.tasks)||Array.isArray(args.item);
@@ -936,7 +948,7 @@ export class Runtime {
     delete payload.risk;delete payload.reason;delete payload.observation_id;delete payload.observe;delete payload.thought;delete payload.tasks;delete payload.item;delete payload.ocr;delete payload.near;
     if(w){
       payload.hwnd=Number(w.hwnd);payload.__pid=w.pid;payload.__started=w.started;
-      if(!['focus','fit_window','resize_window','close_window'].includes(op)){
+      if(!['focus','fit_window','resize_window','window_state','close_window'].includes(op)){
         const f=requireObservation(this.frames,args.observation_id,w.hwnd);
         priorImage=f.image;
         if(f.workerEpoch!==this.driver.epoch)fail('stale_observation','The native worker restarted. Observe again; old element indexes cannot be reused.');
@@ -1041,6 +1053,7 @@ export class Runtime {
       await avoidHud();
       if(Date.now()>=this.deadline||this.remaining<=0)fail('session_limit','Session expired while positioning local controls. No app input was sent.');
       if(op==='drag'&&Date.now()+dragBudgetMs(payload)>=this.deadline)fail('session_limit','Too little session time is left to finish this drag before control ends. No input was sent. End and obtain a new human grant.');
+      if(w)this.taskWindows?.add(Number(w.hwnd));
       Runtime.prototype.recordDispatch.call(this);
       // Count an attempted dispatch, including uncertain delivery, but not a
       // rejected lease or a cancellation that never reached the native worker.
@@ -1062,6 +1075,7 @@ export class Runtime {
       this.check();
       if(generation!==this.generation)fail('control_changed','Control changed during execution. Inspect the result; do not replay this action.');
       if(op==='close_window')return {result,input_completed:true,verification_required:true,refresh_apps:true,...Runtime.prototype.hudStatusFields.call(this)};
+      if(op==='window_state'&&result?.state==='minimized'){this.windowFailures?.delete(Number(w.hwnd));return {result,input_completed:true,verification_required:result.matched!==true,next_action:'restore_before_observing',...Runtime.prototype.hudStatusFields.call(this)};}
       const defaultSettle=op==='move'?0:(this.chainingDepth>0?35:180);
       return {result,input_completed:true,verification_required:true,...Runtime.prototype.hudStatusFields.call(this),...(w?await observeAfterInput(this,{hwnd:w.hwnd,settle_ms:defaultSettle,...args.observe,...((this.chainingDepth>0||this.batchDepth>0)&&priorImage?{carry_image:priorImage}:{})}):{})};
     }
@@ -1117,8 +1131,19 @@ export class Runtime {
       this.frames.delete(view.metadata.observation_id);
       fail('wait_label_not_observed','The text to wait on never appeared and the tree was incomplete. Observe again. The wait itself sent no input; never replay earlier steps.');
     };
+    let previous;
     do {
-      this.check();latest=await observe({hwnd:args.hwnd,with_image:false,query:args.query,native_snapshot_deadline:until,require_native_budget:true,...(wide?{max_nodes:500}:{})});
+      this.check();
+      try{latest=await observe({hwnd:args.hwnd,with_image:false,query:args.query,native_snapshot_deadline:until,require_native_budget:true,...(wide?{max_nodes:500}:{})});}
+      catch(error){
+        if(error?.code!=='wait_observation_timeout'||!previous)throw error;
+        latest=previous;
+        if(gone&&!seen)return labelRefusal(latest);
+        if(args.with_image!==false)this.frames.delete(latest.metadata.observation_id);
+        return finish({matched:false,timed_out:true,...latest});
+      }
+      if(previous)this.frames.delete(previous.metadata.observation_id);
+      previous=undefined;
       const failure=waitFailure(latest,args.abort_on);
       if(failure){
         if(args.with_image===false)return finish({matched:false,aborted:true,abort_match:failure,...latest});
@@ -1157,7 +1182,7 @@ export class Runtime {
         if(args.with_image===false)return finish({matched:false,timed_out:true,...latest});
         this.frames.delete(latest.metadata.observation_id);break;
       }
-      this.frames.delete(latest.metadata.observation_id);
+      previous=latest;
     }while(true);
     // Once the deadline has elapsed, the last completed observation is the
     // only trustworthy frame. Starting another capture here adds latency and
@@ -1192,21 +1217,31 @@ export class Runtime {
       if(performance.now()>=until)return finish({changed:false,timed_out:true,...latest});
       await waitUntil(Math.min(until,performance.now()+500),{check:()=>{this.check();if(generation!==this.generation||this.driver.epoch!==baseline.workerEpoch)fail('control_changed','Control or native worker changed while waiting. Observe again.');}});
       if(performance.now()>=until)return finish({changed:false,timed_out:true,...latest});
-      this.frames.delete(latest.metadata.observation_id);
+      previous=latest;
     }while(true);
   }
   async finish(options={}){
     if(this.finishing)return this.finishing;
+    const taskWindows=[...(this.taskWindows||[])].filter(Number.isSafeInteger);this.taskWindows=null;
     this.generation++;this.frames.clear();this.grants.clear();this.token='';this.sessionExpired=false;this.currentTasks=[];this.latestThought='';this.hudTurnAge=0;this.lastActionPoint=null;this.lastActionHwnd=0;
-    this.finishing=Promise.resolve().then(()=>Runtime.prototype.finishTransaction.call(this,options));
+    this.finishing=Promise.resolve().then(()=>Runtime.prototype.finishTransaction.call(this,{...options,taskWindows}));
     try{return await this.finishing;}finally{this.finishing=null;}
   }
-  async finishTransaction({preserveTask=false}={}){
+  async finishTransaction({preserveTask=false,taskWindows=[]}={}){
+    let focusReturned;
+    const neverControlled=this.guardian.everStarted===true&&this.guardian.everInitialized!==true&&!this.guardian.proc&&this.dispatchStarted!==true&&!this.recoveredTask&&this.driver?.inputMayBeHeld!==true&&this.state!=='stopped'&&this.state!=='paused';
     try{
       await this.driver.abort?.();
-      if(this.guardian.requiresStopAcknowledgement){
+      if(neverControlled)this.recoveryFailure=null;
+      else if(this.guardian.requiresStopAcknowledgement){
         if(typeof this.guardian.endAcknowledged!=='function')fail('guardian_end_unconfirmed','Native End cleanup acknowledgement is unavailable.');
-        const receipt=await this.guardian.endAcknowledged(randomBytes(16).toString('hex'));
+        const restore=process.platform==='win32'&&!preserveTask&&!this.recoveredTask&&this.state==='active'&&taskWindows.length?{restore_windows:taskWindows.slice(-64)}:{};
+        const nonce=randomBytes(16).toString('hex');let receipt;
+        if(restore.restore_windows&&typeof this.sessions?.withInput==='function'){
+          try{receipt=await this.sessions.withInput('return_focus',null,()=>this.guardian.endAcknowledged(nonce,restore),{waitMs:300});}
+          catch(error){if(!['another_session_busy','input_lease_unavailable'].includes(error?.code)||error?.cause?.code==='guardian_end_unconfirmed')throw error;restore.restore_windows=null;receipt=await this.guardian.endAcknowledged(nonce);}
+        }else receipt=await this.guardian.endAcknowledged(nonce,restore);
+        if(restore.restore_windows)focusReturned=receipt.focus_returned===true;else if(taskWindows.length&&restore.restore_windows===null)focusReturned=false;
         if(this.driver.inputMayBeHeld===true)fail('guardian_end_unconfirmed','Input cleanup remains uncertain.');
         if(receipt.state==='stopped'||receipt.state==='paused')this.state=receipt.state;
       }else this.guardian.send({op:'end'});
@@ -1253,7 +1288,7 @@ export class Runtime {
       if(stopped?.unconfirmed||this.lastControlReason==='guardian_stop_unconfirmed')fail('guardian_stop_unconfirmed','Stop remains unconfirmed. Keep the task recovery record; inspect prior actors and input cleanup without replay.');
       if(stopped?.invalid||persistenceFailure(this.lastControlReason))fail('stop_persistence_failed','Stop storage is unverified. Keep the task recovery record and inspect private storage.');
       try{if(this.taskFile)writeAtomicJSON(this.taskFile,{schema:1,open:false});this.taskOpen=false;this.callerHost=null;this.recoveredTask=false;this.dispatchChildren=[];this.dispatchStarted=false;this.watchdogsComplete=true;this.taskDurable=true;}catch{this.taskOpen=true;this.taskDurable=false;throw Object.assign(Error('Input cleanup finished, but task state could not be saved. Updates remain deferred.'),{code:'task_state_write_failed'});}
-    }return {ended:true,state:this.state,restart_required:false,session_handle:this.sessionHandle??null};}
+    }return {ended:true,state:this.state,restart_required:false,session_handle:this.sessionHandle??null,...(focusReturned!==undefined?{focus_returned:focusReturned}:{})};}
   async feedback(args){
     // Revalidate at the persistence boundary too; never store model text,
     // application content, screenshots, paths or arbitrary error messages.
@@ -1294,6 +1329,7 @@ export class Runtime {
     const result=await this.sessions.withInput('launch',{title:path.basename(app)},async()=>{
       this.check();if(launchGeneration!==this.generation)fail('control_changed','Cancelled before launch.');
       if(Date.now()>=this.deadline||this.remaining<=0)fail('session_limit','Session expired or action budget exhausted. Renew the task (end, then ready) and continue from a fresh observation.');
+      if(w)this.taskWindows?.add(Number(w.hwnd));
       Runtime.prototype.recordDispatch.call(this);this.remaining--;
       return (await this.driver.call('launch',{...payload,__permit:a.permit})).result;
     });
@@ -1332,6 +1368,7 @@ export class Runtime {
               await this.action('focus',{hwnd:Number(chosen.hwnd),reason:args.reason,risk:'routine'});
               await Runtime.prototype.settleWindow.call(this,Number(chosen.hwnd),generation);
             }catch(error){if(['control_stopped','control_changed','session_limit','recovered_task_requires_end'].includes(error.code))throw error;}
+            this.taskWindows?.add(Number(chosen.hwnd));
             const observed=await this.observe({hwnd:Number(chosen.hwnd),reason:args.reason});
             return {...observed,result,input_completed:true};
           }
